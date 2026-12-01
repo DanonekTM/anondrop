@@ -15,6 +15,8 @@ A Next.js frontend for the Secrets Share service, providing a modern and secure 
    NEXT_PUBLIC_TURNSTILE_SITE_KEY=your_turnstile_site_key
    ```
 
+   For production behind nginx, set `NEXT_PUBLIC_API_URL=` (empty) so the browser calls `/api` on the same domain. Both values are baked in at build time, so rebuild after changing them. Requires Node.js 20.9 or later.
+
 2. **Install Dependencies**:
    ```bash
    npm install
@@ -51,7 +53,12 @@ For production deployment (e.g., with nginx):
 
 ## Nginx Configuration
 
-The application is designed to be served behind nginx. Example configuration found in `nginx.conf`.
+The application is designed to be served behind nginx:
+
+- `nginx.conf`: manual deployment with TLS; nginx must run on the same machine as the backend.
+- `nginx.docker.conf`: used by the Docker image (`Dockerfile`); plain HTTP, proxies to the `backend` container.
+
+Keep the security headers in both files the same, and keep every `add_header` in the `server` block. An `add_header` inside a `location` block makes nginx drop all the server-level headers for that location.
 
 ## Project Structure
 
@@ -92,7 +99,8 @@ export const metadata = {
 
 ## Development Notes
 
-- The application uses the App Router feature of Next.js 14
+- The application uses the App Router of Next.js 16, exported as static files (`output: "export"`)
+- Linting uses the ESLint CLI (`npm run lint`), because Next.js 16 removed `next lint`
 - Static export is used for production builds
 - All encryption is performed client-side before sending to the API
 - Environment variables prefixed with `NEXT_PUBLIC_` are exposed to the browser
