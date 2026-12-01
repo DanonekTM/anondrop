@@ -1,0 +1,7 @@
+# The backend image only needs these; everything else (.env, data, logs, web/) stays out
+*
+!go.mod
+!go.sum
+!cmd
+!internal
+!config.yaml

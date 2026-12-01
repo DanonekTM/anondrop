@@ -1,0 +1,54 @@
+# Run with: docker compose up -d --build   (settings come from .env, see .env.example)
+services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # Only rate-limit counters live here, so nothing is written to disk
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [anondrop]
+
+  backend:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      REDIS_HOST: redis
+      # Only the web container may set X-Forwarded-For. Not the whole subnet: that would include
+      # the network gateway, which is where connections from the host appear to come from.
+      SERVER_TRUSTED_PROXIES: 172.28.53.10
+    volumes:
+      - secrets:/app/data/secrets
+      - logs:/app/logs
+    depends_on:
+      redis:
+        # The backend checks Redis once at startup and runs without rate limiting if it is missing
+        condition: service_healthy
+    networks: [anondrop]
+
+  web:
+    build:
+      context: ./web
+      args:
+        NEXT_PUBLIC_TURNSTILE_SITE_KEY: ${NEXT_PUBLIC_TURNSTILE_SITE_KEY:?set NEXT_PUBLIC_TURNSTILE_SITE_KEY in .env}
+    restart: unless-stopped
+    ports:
+      - "${ANONDROP_PORT:-8080}:80"
+    depends_on: [backend]
+    networks:
+      anondrop:
+        ipv4_address: 172.28.53.10
+
+networks:
+  anondrop:
+    ipam:
+      config:
+        - subnet: 172.28.53.0/24
+
+volumes:
+  secrets:
+  logs:
