@@ -3,7 +3,6 @@
 import { useState, useRef, useEffect } from "react";
 import { motion } from "framer-motion";
 import { toast } from "sonner";
-import { addMinutes } from "date-fns";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -24,18 +23,24 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { Turnstile } from "@/components/ui/turnstile";
+import { Turnstile, resetTurnstile } from "@/components/ui/turnstile";
 import { createSecret } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { encrypt } from "@/lib/encryption";
 import { Checkbox } from "@/components/ui/checkbox";
+import {
+  CUSTOM_NAME_MAX,
+  CUSTOM_NAME_MIN,
+  NAME_REGEX,
+} from "@/lib/secret-view";
 
+// Values must match expiryOptions in internal/api/handlers/secret_handler.go
 const EXPIRY_OPTIONS = [
-  { value: "10m", label: "10 minutes", minutes: 10 },
-  { value: "30m", label: "30 minutes", minutes: 30 },
-  { value: "1h", label: "1 hour", minutes: 60 },
-  { value: "24h", label: "1 day", minutes: 24 * 60 },
-  { value: "7d", label: "7 days", minutes: 7 * 24 * 60 },
+  { value: "10m", label: "10 minutes" },
+  { value: "30m", label: "30 minutes" },
+  { value: "1h", label: "1 hour" },
+  { value: "24h", label: "1 day" },
+  { value: "7d", label: "7 days" },
 ] as const;
 
 export function CreateSecret() {
@@ -54,9 +59,6 @@ export function CreateSecret() {
   const [successDialogOpen, setSuccessDialogOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [activeTooltip, setActiveTooltip] = useState<string | null>(null);
-
-  // Regex for URL-friendly characters (only alphanumeric)
-  const NAME_REGEX = /^[a-zA-Z0-9]*$/;
 
   const handleCopy = async (textOrEvent: string | React.MouseEvent) => {
     try {
@@ -83,13 +85,6 @@ export function CreateSecret() {
     }
   };
 
-  const getExpiryDate = (option?: string) => {
-    if (!option) return undefined;
-    const expiry = EXPIRY_OPTIONS.find((opt) => opt.value === option);
-    if (!expiry) return undefined;
-    return addMinutes(new Date(), expiry.minutes);
-  };
-
   const getSecretDescription = () => {
     if (isBurnAfterReading) {
       return "This secret can only be viewed once";
@@ -103,18 +98,7 @@ export function CreateSecret() {
     return `This secret will expire in ${expiry.label.toLowerCase()}`;
   };
 
-  const resetCaptcha = () => {
-    const captchaElement = captchaRef.current;
-    if (captchaElement) {
-      const resetFunction = captchaElement.getAttribute("data-reset-function");
-      if (resetFunction && window.turnstile) {
-        const widgetId = captchaElement.getAttribute("data-widget-id");
-        if (widgetId) {
-          window.turnstile.reset(widgetId);
-        }
-      }
-    }
-  };
+  const resetCaptcha = () => resetTurnstile(captchaRef.current);
 
   const validateForm = () => {
     const newErrors: Record<string, string> = {};
@@ -132,8 +116,11 @@ export function CreateSecret() {
         "Custom name can only contain letters and numbers (A-Z, a-z, 0-9)";
     }
 
-    if (customName && customName.length > 32) {
-      newErrors.customName = "Custom name cannot exceed 32 characters";
+    if (
+      customName &&
+      (customName.length < CUSTOM_NAME_MIN || customName.length > CUSTOM_NAME_MAX)
+    ) {
+      newErrors.customName = `Custom name must be ${CUSTOM_NAME_MIN} to ${CUSTOM_NAME_MAX} characters long`;
     }
 
     if (!captchaToken) {
@@ -163,11 +150,10 @@ export function CreateSecret() {
       const encryptedContent = await encrypt(message, password);
 
       // Create the secret
-      const expiryDate = getExpiryDate(expiryOption);
       const response = await createSecret({
         encryptedContent,
         customName: customName || undefined,
-        expiresAt: !isBurnAfterReading ? expiryDate?.toISOString() : undefined,
+        expiresIn: !isBurnAfterReading ? expiryOption : undefined,
         maxViews: isBurnAfterReading ? 1 : undefined,
         captchaToken: captchaToken!,
       });
@@ -331,7 +317,7 @@ export function CreateSecret() {
             <div className="flex items-center">
               <Label htmlFor="customName">Custom Name (optional)</Label>
               {renderInfo(
-                "Optional but if you don't set it you will need to use the link to view the secret. Only letters and numbers are allowed."
+                `Optional. Without it, the link is the only way to view the secret. ${CUSTOM_NAME_MIN} to ${CUSTOM_NAME_MAX} letters and numbers; anyone who guesses the name can fetch the encrypted secret, so pick something hard to guess.`
               )}
             </div>
             <Input
@@ -344,7 +330,7 @@ export function CreateSecret() {
                   setErrors((prev) => ({ ...prev, customName: "" }));
                 }
               }}
-              placeholder="Enter a memorable name for your secret (letters and numbers only)"
+              placeholder={`A hard-to-guess name, ${CUSTOM_NAME_MIN}-${CUSTOM_NAME_MAX} letters and numbers`}
               className={cn(
                 errors.customName &&
                   "border-destructive focus-visible:ring-destructive"
@@ -354,7 +340,7 @@ export function CreateSecret() {
               spellCheck="false"
               pattern="[a-zA-Z0-9]*"
               title="Only letters and numbers are allowed"
-              maxLength={32}
+              maxLength={CUSTOM_NAME_MAX}
             />
             {errors.customName && (
               <p className="text-sm text-destructive">{errors.customName}</p>
@@ -436,8 +422,16 @@ export function CreateSecret() {
             <p className="text-sm text-destructive">{errors.captcha}</p>
           )}
 
-          <Button type="submit" className="w-full" disabled={loading}>
-            {loading ? "Creating..." : "Create Secret"}
+          <Button
+            type="submit"
+            className="w-full"
+            disabled={loading || !captchaToken}
+          >
+            {loading
+              ? "Creating..."
+              : captchaToken
+                ? "Create Secret"
+                : "Verifying you're human..."}
           </Button>
         </motion.form>
       </Card>
