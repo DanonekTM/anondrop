@@ -8,12 +8,18 @@ import (
 	"github.com/google/uuid"
 )
 
-var (
-	// CustomNameRegex defines the allowed characters for custom names (alphanumeric only)
-	CustomNameRegex = regexp.MustCompile("^[a-zA-Z0-9]+$")
+const (
+	// Short names are guessable, and a guess hands out the ciphertext (and burns one-time secrets).
+	MinCustomNameLength = 10
+	MaxCustomNameLength = 32
+	// MaxLifetime caps every secret, including burn-after-reading secrets nobody ever opens.
+	MaxLifetime = 7 * 24 * time.Hour
 )
 
-// ValidateCustomName checks if the custom name is valid
+// CustomNameRegex defines the allowed characters for custom names (alphanumeric only)
+var CustomNameRegex = regexp.MustCompile("^[a-zA-Z0-9]+$")
+
+// ValidateCustomName checks a custom name chosen for a new secret
 func ValidateCustomName(name string) error {
 	if name == "" {
 		return nil // Empty name is valid (optional field)
@@ -21,6 +27,10 @@ func ValidateCustomName(name string) error {
 
 	if !CustomNameRegex.MatchString(name) {
 		return fmt.Errorf("custom name can only contain letters and numbers (A-Z, a-z, 0-9)")
+	}
+
+	if len(name) < MinCustomNameLength || len(name) > MaxCustomNameLength {
+		return fmt.Errorf("custom name must be %d to %d characters long", MinCustomNameLength, MaxCustomNameLength)
 	}
 
 	return nil
@@ -41,39 +51,10 @@ type EncryptedContent struct {
 	IV        string `json:"iv" binding:"required"`
 }
 
-type SecretInput struct {
-	EncryptedContent   EncryptedContent `json:"encryptedContent" binding:"required"`
-	CustomName         string           `json:"customName,omitempty"`
-	ExpiresAt          *time.Time       `json:"expires_at,omitempty"`
-	IsBurnAfterReading bool             `json:"isBurnAfterReading"`
-	CaptchaToken       string           `json:"captchaToken" binding:"required"`
-}
-
-type SecretView struct {
-	EncryptedContent EncryptedContent `json:"encryptedContent"`
-	ExpiresAt        *time.Time       `json:"expires_at,omitempty"`
-	MaxViews         *int             `json:"max_views,omitempty"`
-	ViewCount        int              `json:"view_count"`
-	CustomName       string           `json:"custom_name,omitempty"`
-}
-
-type SecretAccess struct {
-	CaptchaToken string `json:"captchaToken" binding:"required"`
-}
-
-func NewSecret(input *SecretInput) *Secret {
-	return &Secret{
-		ID:                 uuid.New(),
-		CustomName:         input.CustomName,
-		CreatedAt:          time.Now(),
-		ExpiresAt:          input.ExpiresAt,
-		IsBurnAfterReading: input.IsBurnAfterReading,
-	}
-}
-
 func (s *Secret) IsExpired() bool {
-	if s.ExpiresAt == nil {
-		return false
+	now := time.Now()
+	if s.ExpiresAt != nil && now.After(*s.ExpiresAt) {
+		return true
 	}
-	return time.Now().After(*s.ExpiresAt)
+	return now.Sub(s.CreatedAt) > MaxLifetime
 }

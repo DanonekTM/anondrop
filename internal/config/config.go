@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/viper"
 )
@@ -22,6 +23,8 @@ type ServerConfig struct {
 	Port int    `mapstructure:"port"`
 	Host string `mapstructure:"host"`
 	Env  string `mapstructure:"env"`
+	// TrustedProxies may set X-Forwarded-For; everyone else's header is ignored
+	TrustedProxies []string `mapstructure:"trusted_proxies"`
 }
 
 type SecurityConfig struct {
@@ -41,12 +44,9 @@ type RateLimitConfig struct {
 }
 
 type SecretsConfig struct {
-	MaxSizeBytes         int    `mapstructure:"max_size_bytes"`
-	MaxCustomNameLength  int    `mapstructure:"max_custom_name_length"`
-	DefaultExpiryMinutes int    `mapstructure:"default_expiry_minutes"`
-	MaxExpiryDays        int    `mapstructure:"max_expiry_days"`
-	StoragePath          string `mapstructure:"storage_path"`
-	CleanupIntervalSec   int    `mapstructure:"cleanup_interval_sec"`
+	MaxSizeBytes       int    `mapstructure:"max_size_bytes"`
+	StoragePath        string `mapstructure:"storage_path"`
+	CleanupIntervalSec int    `mapstructure:"cleanup_interval_sec"`
 }
 
 type RedisConfig struct {
@@ -94,6 +94,11 @@ func LoadConfig(configPath string) (*Config, error) {
 	viper.SetConfigName("config")
 	viper.SetConfigType("yaml")
 	viper.AddConfigPath(configPath)
+	// Any key in config.yaml can be overridden from the environment, e.g. server.host -> SERVER_HOST
+	viper.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+	viper.AutomaticEnv()
+	// Older config.yaml files lack this key; without it gin trusts no proxy and every visitor shares nginx's IP
+	viper.SetDefault("server.trusted_proxies", []string{"127.0.0.1", "::1"})
 
 	if err := viper.ReadInConfig(); err != nil {
 		return nil, fmt.Errorf("error reading config file: %w", err)
@@ -103,9 +108,6 @@ func LoadConfig(configPath string) (*Config, error) {
 	if err := viper.Unmarshal(&config); err != nil {
 		return nil, fmt.Errorf("error unmarshaling config: %w", err)
 	}
-
-	// Load environment variables
-	viper.AutomaticEnv()
 
 	// Load sensitive configuration from environment
 	config.Redis.Password = os.Getenv("REDIS_PASSWORD")

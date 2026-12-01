@@ -1,15 +1,11 @@
-const API_URL = process.env.NEXT_PUBLIC_API_URL;
+import type { EncryptedContent } from "@/lib/secret-view";
 
-interface EncryptedContent {
-  encrypted: string;
-  salt: string;
-  iv: string;
-}
+const API_URL = process.env.NEXT_PUBLIC_API_URL;
 
 interface CreateSecretRequest {
   encryptedContent: EncryptedContent;
   customName?: string;
-  expiresAt?: string;
+  expiresIn?: string; // "10m" | "30m" | "1h" | "24h" | "7d"; the server computes the expiry
   maxViews?: number;
   captchaToken: string;
 }
@@ -19,16 +15,8 @@ export interface ViewSecretRequest {
 }
 
 export interface ViewSecretResponse {
-  encryptedContent: {
-    encrypted: string;
-    salt: string;
-    iv: string;
-  };
+  encryptedContent: EncryptedContent;
   expiresAt?: string;
-  maxViews?: number;
-  viewCount: number;
-  error?: string;
-  message?: string;
   isBurnAfterReading?: boolean;
 }
 

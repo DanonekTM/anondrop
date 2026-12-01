@@ -8,6 +8,7 @@ declare global {
   interface TurnstileOptions {
     sitekey: string;
     callback: (token: string) => void;
+    "expired-callback"?: () => void;
     theme?: "light" | "dark" | "auto";
     appearance?: "always" | "execute" | "interaction-only";
     size?: "normal" | "compact";
@@ -48,12 +49,6 @@ const Turnstile = React.forwardRef<HTMLDivElement, TurnstileProps>(
       [onVerify]
     );
 
-    const reset = () => {
-      if (widgetIdRef.current && window.turnstile) {
-        window.turnstile.reset(widgetIdRef.current);
-      }
-    };
-
     useEffect(() => {
       const currentContainer = containerRef.current;
       if (!currentContainer) return;
@@ -77,10 +72,14 @@ const Turnstile = React.forwardRef<HTMLDivElement, TurnstileProps>(
             sitekey: process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY as string,
             theme: theme === "dark" ? "dark" : "light",
             callback: handleVerify,
-            "refresh-expired": "manual",
+            // Drop the expired token; "auto" then issues a fresh one via callback
+            "expired-callback": () => handleVerify(""),
+            "refresh-expired": "auto",
             "retry-if-not-visible": false,
             appearance: "interaction-only",
           });
+          // Set directly: a render-time attribute would be stale, since the ID only exists after render
+          currentContainer.dataset.widgetId = widgetIdRef.current;
         }
       };
 
@@ -97,6 +96,7 @@ const Turnstile = React.forwardRef<HTMLDivElement, TurnstileProps>(
           try {
             window.turnstile.remove(widgetIdRef.current);
             widgetIdRef.current = undefined;
+            delete currentContainer.dataset.widgetId;
           } catch (e) {
             console.error("Failed to remove widget during cleanup:", e);
           }
@@ -117,8 +117,6 @@ const Turnstile = React.forwardRef<HTMLDivElement, TurnstileProps>(
           }
         }}
         className="mt-4"
-        data-widget-id={widgetIdRef.current}
-        data-reset-function={reset.name}
       />
     );
   }
@@ -126,4 +124,12 @@ const Turnstile = React.forwardRef<HTMLDivElement, TurnstileProps>(
 
 Turnstile.displayName = "Turnstile";
 
-export { Turnstile };
+/** Resets the widget rendered in this container so a fresh token can be issued. */
+function resetTurnstile(container: HTMLDivElement | null) {
+  const widgetId = container?.getAttribute("data-widget-id");
+  if (widgetId && window.turnstile) {
+    window.turnstile.reset(widgetId);
+  }
+}
+
+export { Turnstile, resetTurnstile };

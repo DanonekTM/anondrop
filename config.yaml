@@ -2,6 +2,10 @@ server:
   port: 8081
   host: "localhost"
   env: "development"
+  # Proxies allowed to set X-Forwarded-For (IPs or CIDRs). Comma-separated when set via SERVER_TRUSTED_PROXIES.
+  trusted_proxies:
+    - "127.0.0.1"
+    - "::1"
 
 security:
   enable_captcha: true
@@ -25,11 +29,8 @@ rate_limit:
 
 secrets:
   max_size_bytes: 500
-  max_custom_name_length: 32
-  default_expiry_minutes: 10
-  max_expiry_days: 7
   storage_path: "data/secrets"
-  cleanup_interval_sec: 30 # Run cleanup every 5 minutes by default
+  cleanup_interval_sec: 30 # Run cleanup every 30 seconds
 
 redis:
   host: "localhost"

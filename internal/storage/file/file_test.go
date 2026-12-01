@@ -1,6 +1,7 @@
 package file
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -105,7 +106,7 @@ func TestFileStore(t *testing.T) {
 
 	// Test deleting a secret
 	t.Run("Delete secret", func(t *testing.T) {
-		err := store.Delete(secret.ID.String())
+		_, err := store.Delete(secret.ID.String())
 		if err != nil {
 			t.Fatalf("Failed to delete secret: %v", err)
 		}
@@ -197,9 +198,12 @@ func TestBurnAfterReading(t *testing.T) {
 		t.Fatal("Secret should be retrievable on first read")
 	}
 
-	// Delete the secret immediately after reading
-	if err := store.Delete(secret.ID.String()); err != nil {
-		t.Fatalf("Failed to delete secret: %v", err)
+	// Delete the secret immediately after reading; only the first delete may win
+	if deleted, err := store.Delete(secret.ID.String()); err != nil || !deleted {
+		t.Fatalf("First delete should remove the secret: deleted=%v err=%v", deleted, err)
+	}
+	if deleted, err := store.Delete(secret.ID.String()); err != nil || deleted {
+		t.Fatalf("Second delete should report nothing deleted: deleted=%v err=%v", deleted, err)
 	}
 
 	// Second read should return nil (secret should be deleted)
@@ -233,13 +237,10 @@ func TestCustomNameUniqueness(t *testing.T) {
 		t.Fatalf("Failed to store first secret: %v", err)
 	}
 
-	// Check if custom name is taken
-	taken, err := store.IsCustomNameTaken("unique-name")
-	if err != nil {
-		t.Fatalf("Failed to check custom name: %v", err)
-	}
-	if !taken {
-		t.Error("Expected custom name to be taken")
+	// The name resolves to the first secret
+	owner, err := store.GetByCustomName("unique-name")
+	if err != nil || owner == nil || owner.ID != firstSecret.ID {
+		t.Fatalf("Expected name to resolve to the first secret: owner=%v err=%v", owner, err)
 	}
 
 	// Try to store second secret with same custom name
@@ -276,5 +277,52 @@ func TestCustomNameUniqueness(t *testing.T) {
 
 	if err := store.Store(differentNameSecret); err != nil {
 		t.Errorf("Failed to store secret with different custom name: %v", err)
+	}
+}
+
+func TestCustomNameReleasedOnDelete(t *testing.T) {
+	testDir, cleanup := setupTestDir(t)
+	defer cleanup()
+
+	store, err := NewFileStore(testDir)
+	if err != nil {
+		t.Fatalf("Failed to create file store: %v", err)
+	}
+
+	first := &models.Secret{ID: uuid.New(), CustomName: "reusedname", CreatedAt: time.Now()}
+	if err := store.Store(first); err != nil {
+		t.Fatalf("Failed to store secret: %v", err)
+	}
+	if _, err := store.Delete(first.ID.String()); err != nil {
+		t.Fatalf("Failed to delete secret: %v", err)
+	}
+	if got, _ := store.GetByCustomName("reusedname"); got != nil {
+		t.Error("Deleted secret should not resolve by name")
+	}
+
+	second := &models.Secret{ID: uuid.New(), CustomName: "reusedname", CreatedAt: time.Now()}
+	if err := store.Store(second); err != nil {
+		t.Fatalf("Name should be free after delete: %v", err)
+	}
+}
+
+func TestExistingSecretsGetNameIndex(t *testing.T) {
+	testDir, cleanup := setupTestDir(t)
+	defer cleanup()
+
+	// A secret written by the old store, before the name index existed
+	legacy := &models.Secret{ID: uuid.New(), CustomName: "oldname", CreatedAt: time.Now()}
+	data, _ := json.Marshal(legacy)
+	if err := os.WriteFile(filepath.Join(testDir, legacy.ID.String()+".json"), data, 0600); err != nil {
+		t.Fatalf("Failed to write legacy secret: %v", err)
+	}
+
+	store, err := NewFileStore(testDir)
+	if err != nil {
+		t.Fatalf("Failed to create file store: %v", err)
+	}
+	got, err := store.GetByCustomName("oldname")
+	if err != nil || got == nil || got.ID != legacy.ID {
+		t.Fatalf("Legacy secret should resolve by name: got=%v err=%v", got, err)
 	}
 }

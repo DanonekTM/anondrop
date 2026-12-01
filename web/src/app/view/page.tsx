@@ -8,14 +8,18 @@ import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Turnstile } from "@/components/ui/turnstile";
+import { Turnstile, resetTurnstile } from "@/components/ui/turnstile";
 import { Eye, EyeOff, AlertTriangle } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import Link from "next/link";
 import { viewSecret } from "@/lib/api";
-import { formatDistanceToNow } from "date-fns";
-import { decrypt } from "@/lib/encryption";
 import { LoadingState } from "@/components/loading-state";
+import {
+  decryptOrToast,
+  secretStatusMessage,
+  type EncryptedContent,
+  type SecretInfo,
+} from "@/lib/secret-view";
 
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -39,16 +43,10 @@ function ViewSecretContent() {
   const [loading, setLoading] = useState(false);
   const [captchaToken, setCaptchaToken] = useState<string>();
   const captchaRef = useRef<HTMLDivElement>(null);
-  const [secretInfo, setSecretInfo] = useState<{
-    expiresAt?: string;
-    isBurnAfterReading?: boolean;
-  }>();
-  const [encryptedContent, setEncryptedContent] = useState<{
-    encrypted: string;
-    salt: string;
-    iv: string;
-  } | null>(null);
-  const [hasFetchedSecret, setHasFetchedSecret] = useState(false);
+  const [secretInfo, setSecretInfo] = useState<SecretInfo>();
+  // Kept after the first fetch so a mistyped password can be retried without fetching again
+  const [encryptedContent, setEncryptedContent] =
+    useState<EncryptedContent | null>(null);
 
   // Clear secret data when window is closed/refreshed
   useEffect(() => {
@@ -89,105 +87,39 @@ function ViewSecretContent() {
     );
   }
 
-  const resetCaptcha = () => {
-    const captchaElement = captchaRef.current;
-    if (captchaElement) {
-      const resetFunction = captchaElement.getAttribute("data-reset-function");
-      if (resetFunction && window.turnstile) {
-        const widgetId = captchaElement.getAttribute("data-widget-id");
-        if (widgetId) {
-          window.turnstile.reset(widgetId);
-        }
-      }
-    }
-  };
+  const resetCaptcha = () => resetTurnstile(captchaRef.current);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
 
     try {
-      // If we haven't fetched the secret yet, fetch it from the API
-      if (!hasFetchedSecret) {
+      let content = encryptedContent;
+
+      // Fetch the secret only once; later attempts reuse the stored content
+      if (!content) {
         if (!captchaToken) {
           toast.error("Please complete the captcha verification");
-          setLoading(false);
           return;
         }
 
         const response = await viewSecret(id, { captchaToken });
-
-        if (response.error) {
-          toast.error(response.error);
-          resetCaptcha();
-          setCaptchaToken(undefined);
-          setLoading(false);
-          return;
-        }
-
-        setEncryptedContent(response.encryptedContent);
+        content = response.encryptedContent;
+        setEncryptedContent(content);
         setSecretInfo({
           expiresAt: response.expiresAt,
           isBurnAfterReading: response.isBurnAfterReading,
         });
-        setHasFetchedSecret(true);
         resetCaptcha();
         setCaptchaToken(undefined);
-
-        // Try to decrypt with the initial password
-        try {
-          const decryptedMessage = await decrypt(
-            response.encryptedContent.encrypted,
-            response.encryptedContent.salt,
-            response.encryptedContent.iv,
-            password
-          );
-          setMessage(decryptedMessage);
-        } catch (decryptError) {
-          if (
-            decryptError instanceof Error &&
-            decryptError.name === "OperationError"
-          ) {
-            toast.error("Invalid password. Please try again.");
-          } else {
-            console.error("Unexpected decryption error:", decryptError);
-            toast.error("Failed to decrypt the message. Please try again.");
-          }
-          setPassword("");
-          setLoading(false);
-          return;
-        }
-      } else {
-        // For subsequent attempts, use the stored encrypted content
-        if (!encryptedContent) {
-          toast.error("No encrypted content available");
-          setLoading(false);
-          return;
-        }
-
-        try {
-          const decryptedMessage = await decrypt(
-            encryptedContent.encrypted,
-            encryptedContent.salt,
-            encryptedContent.iv,
-            password
-          );
-          setMessage(decryptedMessage);
-        } catch (decryptError) {
-          if (
-            decryptError instanceof Error &&
-            decryptError.name === "OperationError"
-          ) {
-            toast.error("Invalid password. Please try again.");
-          } else {
-            console.error("Unexpected decryption error:", decryptError);
-            toast.error("Failed to decrypt the message. Please try again.");
-          }
-          setPassword("");
-          setLoading(false);
-          return;
-        }
       }
+
+      const decryptedMessage = await decryptOrToast(content, password);
+      if (decryptedMessage === null) {
+        setPassword("");
+        return;
+      }
+      setMessage(decryptedMessage);
     } catch (err) {
       const errorMessage =
         err instanceof Error ? err.message : "Failed to view secret";
@@ -198,28 +130,9 @@ function ViewSecretContent() {
       );
       resetCaptcha();
       setCaptchaToken(undefined);
-      setHasFetchedSecret(false);
     } finally {
       setLoading(false);
     }
-  };
-
-  const getSecretStatusMessage = () => {
-    if (!secretInfo) {
-      return "This message is only visible until you close this tab";
-    }
-
-    if (secretInfo.isBurnAfterReading) {
-      return "This message is only visible until you close this tab";
-    }
-
-    if (secretInfo.expiresAt) {
-      const expiryDate = new Date(secretInfo.expiresAt);
-      const timeLeft = formatDistanceToNow(expiryDate, { addSuffix: true });
-      return `This secret will expire ${timeLeft}`;
-    }
-
-    return "This message is only visible until you close this tab";
   };
 
   return (
@@ -269,7 +182,7 @@ function ViewSecretContent() {
                 </div>
               </div>
 
-              {!hasFetchedSecret && (
+              {!encryptedContent && (
                 <div>
                   <Turnstile
                     onVerify={setCaptchaToken}
@@ -279,16 +192,22 @@ function ViewSecretContent() {
                 </div>
               )}
 
-              <Button type="submit" className="w-full" disabled={loading}>
+              <Button
+                type="submit"
+                className="w-full"
+                disabled={loading || (!encryptedContent && !captchaToken)}
+              >
                 {loading ? (
                   <div className="flex items-center justify-center gap-2">
                     <Spinner size="sm" />
                     <span>
-                      {hasFetchedSecret
+                      {encryptedContent
                         ? "Decrypting..."
                         : "Fetching secret..."}
                     </span>
                   </div>
+                ) : !encryptedContent && !captchaToken ? (
+                  "Verifying you're human..."
                 ) : (
                   "View Secret"
                 )}
@@ -306,7 +225,7 @@ function ViewSecretContent() {
                 <pre className="whitespace-pre-wrap break-words">{message}</pre>
               </div>
               <p className="text-sm text-muted-foreground">
-                {getSecretStatusMessage()}
+                {secretStatusMessage(secretInfo)}
               </p>
               <Button
                 onClick={() => {

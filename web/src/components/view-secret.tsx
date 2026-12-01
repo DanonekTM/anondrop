@@ -1,20 +1,25 @@
 "use client";
 
-import { useState, useRef } from "react";
+import { useState, useRef, useContext } from "react";
 import { motion } from "framer-motion";
 import { toast } from "sonner";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Turnstile } from "@/components/ui/turnstile";
+import { Turnstile, resetTurnstile } from "@/components/ui/turnstile";
 import { viewSecretByName } from "@/lib/api";
-import { formatDistanceToNow } from "date-fns";
 import { Eye, EyeOff } from "lucide-react";
-import { decrypt } from "@/lib/encryption";
-import { useContext } from "react";
 import { TabsContext } from "@/app/tabs-context";
 import { cn } from "@/lib/utils";
+import {
+  CUSTOM_NAME_MAX,
+  NAME_REGEX,
+  decryptOrToast,
+  secretStatusMessage,
+  type EncryptedContent,
+  type SecretInfo,
+} from "@/lib/secret-view";
 
 export function ViewSecret() {
   const [name, setName] = useState("");
@@ -24,87 +29,27 @@ export function ViewSecret() {
   const [loading, setLoading] = useState(false);
   const [captchaToken, setCaptchaToken] = useState<string>();
   const captchaRef = useRef<HTMLDivElement>(null);
-  const [secretInfo, setSecretInfo] = useState<{
-    expiresAt?: string;
-    isBurnAfterReading?: boolean;
-  }>();
+  const [secretInfo, setSecretInfo] = useState<SecretInfo>();
   const [error, setError] = useState("");
 
-  // Regex for URL-friendly characters (only alphanumeric)
-  const NAME_REGEX = /^[a-zA-Z0-9]*$/;
-
-  // Store the encrypted content locally for secrets, keyed by name
+  // Keep fetched content per name, so a mistyped password can be retried
+  // without fetching (and, for one-time secrets, burning) it again
   const [encryptedContentMap, setEncryptedContentMap] = useState<
-    Record<
-      string,
-      {
-        encrypted: string;
-        salt: string;
-        iv: string;
-        isBurnAfterReading: boolean;
-        expiresAt?: string;
-      }
-    >
+    Record<string, EncryptedContent & SecretInfo>
   >({});
 
   const { setActiveTab } = useContext(TabsContext);
 
-  const resetCaptcha = () => {
-    const captchaElement = captchaRef.current;
-    if (captchaElement) {
-      const resetFunction = captchaElement.getAttribute("data-reset-function");
-      if (resetFunction && window.turnstile) {
-        const widgetId = captchaElement.getAttribute("data-widget-id");
-        if (widgetId) {
-          window.turnstile.reset(widgetId);
-        }
-      }
-    }
-  };
+  const resetCaptcha = () => resetTurnstile(captchaRef.current);
 
   const handleDecryption = async (
-    encryptedContent: { encrypted: string; salt: string; iv: string },
+    encryptedContent: EncryptedContent,
     password: string
   ) => {
-    try {
-      const decryptedMessage = await decrypt(
-        encryptedContent.encrypted,
-        encryptedContent.salt,
-        encryptedContent.iv,
-        password
-      );
-      setMessage(decryptedMessage);
-      return true;
-    } catch (decryptError) {
-      if (
-        decryptError instanceof Error &&
-        decryptError.name === "OperationError"
-      ) {
-        toast.error("Invalid password. Please try again.");
-      } else {
-        console.error("Unexpected decryption error:", decryptError);
-        toast.error("Failed to decrypt the message. Please try again.");
-      }
-      return false;
-    }
-  };
-
-  const getSecretStatusMessage = () => {
-    if (!secretInfo) {
-      return "This message is only visible until you close this tab";
-    }
-
-    if (secretInfo.isBurnAfterReading) {
-      return "This message is only visible until you close this tab";
-    }
-
-    if (secretInfo.expiresAt) {
-      const expiryDate = new Date(secretInfo.expiresAt);
-      const timeLeft = formatDistanceToNow(expiryDate, { addSuffix: true });
-      return `This secret will expire ${timeLeft}`;
-    }
-
-    return "This message is only visible until you close this tab";
+    const decryptedMessage = await decryptOrToast(encryptedContent, password);
+    if (decryptedMessage === null) return false;
+    setMessage(decryptedMessage);
+    return true;
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -154,7 +99,7 @@ export function ViewSecret() {
         ...prev,
         [name]: {
           ...data.encryptedContent,
-          isBurnAfterReading: data.maxViews === 1,
+          isBurnAfterReading: data.isBurnAfterReading,
           expiresAt: data.expiresAt,
         },
       }));
@@ -163,7 +108,7 @@ export function ViewSecret() {
       if (success) {
         setSecretInfo({
           expiresAt: data.expiresAt,
-          isBurnAfterReading: data.maxViews === 1,
+          isBurnAfterReading: data.isBurnAfterReading,
         });
         setPassword("");
         setCaptchaToken(undefined);
@@ -216,7 +161,7 @@ export function ViewSecret() {
               spellCheck="false"
               pattern="[a-zA-Z0-9]*"
               title="Only letters and numbers are allowed"
-              maxLength={32}
+              maxLength={CUSTOM_NAME_MAX}
               className={cn(
                 error && "border-destructive focus-visible:ring-destructive"
               )}
@@ -264,8 +209,16 @@ export function ViewSecret() {
             )}
           </div>
 
-          <Button type="submit" className="w-full" disabled={loading}>
-            {loading ? "Loading..." : "View Secret"}
+          <Button
+            type="submit"
+            className="w-full"
+            disabled={loading || (!encryptedContentMap[name] && !captchaToken)}
+          >
+            {loading
+              ? "Loading..."
+              : !encryptedContentMap[name] && !captchaToken
+                ? "Verifying you're human..."
+                : "View Secret"}
           </Button>
         </motion.form>
       ) : (
@@ -280,7 +233,7 @@ export function ViewSecret() {
             <pre className="whitespace-pre-wrap break-words">{message}</pre>
           </div>
           <p className="text-sm text-muted-foreground">
-            {getSecretStatusMessage()}
+            {secretStatusMessage(secretInfo)}
           </p>
           <Button
             onClick={() => {

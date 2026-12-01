@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/go-redis/redis/v8"
+	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -35,48 +35,22 @@ func NewRedisStore(host string, port int, password string, username string, db i
 	}, nil
 }
 
+// CheckRateLimit counts this request and reports whether it is within both limits.
+// Counting first (INCR) and comparing after keeps it correct under concurrent requests.
+// SET ... NX EX creates each counter with its TTL only once (INCR keeps it); works on Redis 2.6.12+.
 func (s *RedisStore) CheckRateLimit(ctx context.Context, ip string, route string, requestsPerHour, requestsPerMinute int) (bool, error) {
-	// Check hour limit first
-	hourKey := fmt.Sprintf("%s%s:%s:hour", rateLimitPrefix, ip, route)
-	hourCount, err := s.client.Get(ctx, hourKey).Int64()
-	if err != nil && err != redis.Nil {
-		return false, fmt.Errorf("failed to get hour count: %w", err)
-	}
-	if hourCount >= int64(requestsPerHour) {
-		return false, nil
+	key := fmt.Sprintf("%s%s:%s", rateLimitPrefix, ip, route)
+
+	pipe := s.client.TxPipeline()
+	pipe.SetNX(ctx, key+":hour", 0, time.Hour)
+	hourCount := pipe.Incr(ctx, key+":hour")
+	pipe.SetNX(ctx, key+":minute", 0, time.Minute)
+	minuteCount := pipe.Incr(ctx, key+":minute")
+	if _, err := pipe.Exec(ctx); err != nil {
+		return false, fmt.Errorf("failed to update rate limit counters: %w", err)
 	}
 
-	// Check minute limit
-	minuteKey := fmt.Sprintf("%s%s:%s:minute", rateLimitPrefix, ip, route)
-	minuteCount, err := s.client.Get(ctx, minuteKey).Int64()
-	if err != nil && err != redis.Nil {
-		return false, fmt.Errorf("failed to get minute count: %w", err)
-	}
-	if minuteCount >= int64(requestsPerMinute) {
-		return false, nil
-	}
-
-	// If we're under both limits, increment the counters
-	pipe := s.client.Pipeline()
-
-	// Increment hour counter
-	pipe.Incr(ctx, hourKey)
-	if hourCount == 0 {
-		pipe.Expire(ctx, hourKey, time.Hour)
-	}
-
-	// Increment minute counter
-	pipe.Incr(ctx, minuteKey)
-	if minuteCount == 0 {
-		pipe.Expire(ctx, minuteKey, time.Minute)
-	}
-
-	_, err = pipe.Exec(ctx)
-	if err != nil {
-		return false, fmt.Errorf("failed to increment rate limit counters: %w", err)
-	}
-
-	return true, nil
+	return hourCount.Val() <= int64(requestsPerHour) && minuteCount.Val() <= int64(requestsPerMinute), nil
 }
 
 func (s *RedisStore) Close() error {

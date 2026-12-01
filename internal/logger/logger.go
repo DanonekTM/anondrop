@@ -110,7 +110,12 @@ func NewLogger(cfg *Config, production bool) (*Logger, error) {
 }
 
 func (l *Logger) log(level LogLevel, logType string, message string, data interface{}) {
-	if !l.config.Enabled {
+	if l == nil {
+		// Called before Init (e.g. while loading .env or config): print instead of crashing
+		fmt.Fprintf(os.Stderr, "%s: %s %v\n", level, message, data)
+		return
+	}
+	if !l.config.Enabled || (l.production && level == DebugLevel) {
 		return
 	}
 

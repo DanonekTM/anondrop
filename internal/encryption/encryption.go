@@ -9,8 +9,6 @@ import (
 	"fmt"
 	"io"
 
-	"secrets-share/internal/logger"
-
 	"golang.org/x/crypto/pbkdf2"
 )
 
@@ -31,24 +29,14 @@ func NewEncryptor(serverKey string) *Encryptor {
 }
 
 func (e *Encryptor) Encrypt(data []byte, password string) ([]byte, error) {
-	logger.Debug("Encrypting data", map[string]interface{}{
-		"data_length": len(data),
-		"password":    password,
-	})
 	// Generate a random salt
 	salt := make([]byte, saltSize)
 	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
 		return nil, fmt.Errorf("failed to generate salt: %w", err)
 	}
-	logger.Debug("Generated salt", map[string]interface{}{
-		"salt": fmt.Sprintf("%x", salt),
-	})
 
 	// Derive key from password and salt
 	key := e.deriveKey(password, salt)
-	logger.Debug("Derived key", map[string]interface{}{
-		"key": fmt.Sprintf("%x", key),
-	})
 
 	// Create cipher block
 	block, err := aes.NewCipher(key)
@@ -81,25 +69,15 @@ func (e *Encryptor) Encrypt(data []byte, password string) ([]byte, error) {
 }
 
 func (e *Encryptor) Decrypt(encrypted []byte, password string) ([]byte, error) {
-	logger.Debug("Decrypting data", map[string]interface{}{
-		"data_length": len(encrypted),
-		"password":    password,
-	})
 	if len(encrypted) < saltSize+12 { // 12 is the minimum nonce size for GCM
 		return nil, fmt.Errorf("encrypted data is too short")
 	}
 
 	// Extract salt
 	salt := encrypted[:saltSize]
-	logger.Debug("Extracted salt", map[string]interface{}{
-		"salt": fmt.Sprintf("%x", salt),
-	})
 
 	// Derive key from password and salt
 	key := e.deriveKey(password, salt)
-	logger.Debug("Derived key", map[string]interface{}{
-		"key": fmt.Sprintf("%x", key),
-	})
 
 	// Create cipher block
 	block, err := aes.NewCipher(key)
