@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 
 	"secrets-share/internal/captcha"
 	"secrets-share/internal/config"
@@ -21,7 +22,18 @@ import (
 var (
 	// UUID regex pattern
 	uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+	// expiryOptions are the lifetimes a client may pick; the server computes the expiry time itself.
+	expiryOptions = map[string]time.Duration{
+		"10m": 10 * time.Minute,
+		"30m": 30 * time.Minute,
+		"1h":  time.Hour,
+		"24h": 24 * time.Hour,
+		"7d":  7 * 24 * time.Hour,
+	}
 )
+
+const defaultExpiry = "10m"
 
 // SecretAPIHandler handles HTTP requests for secrets
 type SecretAPIHandler struct {
@@ -65,14 +77,31 @@ type APISecretContentResponse struct {
 type APICreateSecretRequest struct {
 	EncryptedContent models.EncryptedContent `json:"encryptedContent" binding:"required"`
 	CustomName       string                  `json:"customName,omitempty"`
-	ExpiresAt        *time.Time              `json:"expiresAt,omitempty"`
+	ExpiresIn        string                  `json:"expiresIn,omitempty"` // one of expiryOptions; ignored for burn-after-reading
 	MaxViews         *int                    `json:"maxViews,omitempty"`
-	CaptchaToken     string                  `json:"captchaToken" binding:"required"`
+	CaptchaToken     string                  `json:"captchaToken"`
 }
 
 // APIViewSecretRequest represents a request to view a secret
 type APIViewSecretRequest struct {
-	CaptchaToken string `json:"captchaToken" binding:"required"`
+	CaptchaToken string `json:"captchaToken"`
+}
+
+// captchaOK checks the captcha when it is enabled. On failure it writes the response and returns false.
+func (h *SecretAPIHandler) captchaOK(c *gin.Context, token string) bool {
+	if !h.config.Security.EnableCaptcha {
+		return true
+	}
+	result, err := h.captchaClient.Verify(token, c.ClientIP())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to verify captcha"})
+		return false
+	}
+	if !result.Success {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid captcha"})
+		return false
+	}
+	return true
 }
 
 // CreateSecret handles the creation of a new secret
@@ -96,79 +125,37 @@ func (h *SecretAPIHandler) CreateSecret(c *gin.Context) {
 		return
 	}
 
-	// Verify captcha token
-	if h.config.Security.EnableCaptcha {
-		result, err := h.captchaClient.Verify(req.CaptchaToken, c.ClientIP())
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to verify captcha"})
-			return
-		}
-		if !result.Success {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid captcha"})
-			return
-		}
-	}
-
-	// Create secret input
-	input := &models.SecretInput{
-		EncryptedContent:   req.EncryptedContent,
+	secret := &models.Secret{
+		ID:                 uuid.New(),
 		CustomName:         req.CustomName,
-		ExpiresAt:          req.ExpiresAt,
+		CreatedAt:          time.Now(),
 		IsBurnAfterReading: req.MaxViews != nil && *req.MaxViews == 1,
-		CaptchaToken:       req.CaptchaToken,
 	}
 
-	// Create secret model
-	secret := models.NewSecret(input)
-
-	// Handle expiry time based on whether it's a burn-after-reading secret
-	if input.IsBurnAfterReading {
-		// Burn-after-reading secrets have no expiry time
-		secret.ExpiresAt = nil
-	} else {
-		// Calculate allowed expiry times
-		now := time.Now()
-		allowedExpiryTimes := map[time.Duration]bool{
-			10 * time.Minute:   true,
-			30 * time.Minute:   true,
-			1 * time.Hour:      true,
-			24 * time.Hour:     true,
-			7 * 24 * time.Hour: true,
+	// Burn-after-reading secrets have no expiry time; models.MaxLifetime still caps them
+	if !secret.IsBurnAfterReading {
+		expiresIn := req.ExpiresIn
+		if expiresIn == "" {
+			expiresIn = defaultExpiry
 		}
-
-		if secret.ExpiresAt == nil {
-			// Set default expiry (10 minutes)
-			defaultExpiry := now.Add(10 * time.Minute)
-			secret.ExpiresAt = &defaultExpiry
-		} else {
-			// Calculate the duration between now and the requested expiry time
-			duration := secret.ExpiresAt.Sub(now)
-
-			// Check if the duration matches any of the allowed options
-			isAllowedDuration := false
-			for allowedDuration := range allowedExpiryTimes {
-				// Allow for 1-second precision to handle slight timing differences
-				if duration >= allowedDuration-time.Second && duration <= allowedDuration+time.Second {
-					isAllowedDuration = true
-					// Normalize the expiry time to exact duration
-					exactExpiry := now.Add(allowedDuration)
-					secret.ExpiresAt = &exactExpiry
-					break
-				}
-			}
-
-			if !isAllowedDuration {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid expiry time. Allowed values are: 10 minutes, 30 minutes, 1 hour, 1 day, or 7 days"})
-				return
-			}
+		duration, ok := expiryOptions[expiresIn]
+		if !ok {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid expiry time. Allowed values are: 10m, 30m, 1h, 24h, 7d"})
+			return
 		}
+		expiresAt := secret.CreatedAt.Add(duration)
+		secret.ExpiresAt = &expiresAt
+	}
+
+	if !h.captchaOK(c, req.CaptchaToken) {
+		return
 	}
 
 	// Combine all client-side encrypted data into a single string
 	combinedData := fmt.Sprintf("%s.%s.%s",
-		input.EncryptedContent.Encrypted,
-		input.EncryptedContent.Salt,
-		input.EncryptedContent.IV,
+		req.EncryptedContent.Encrypted,
+		req.EncryptedContent.Salt,
+		req.EncryptedContent.IV,
 	)
 
 	// Server-side encryption of the combined data
@@ -233,6 +220,48 @@ func (h *SecretAPIHandler) decryptAndPrepareSecret(secret *models.Secret) (*APIS
 	}, nil
 }
 
+// serveSecret sends a found secret back, deleting it if it expired or is burn-after-reading.
+func (h *SecretAPIHandler) serveSecret(c *gin.Context, secret *models.Secret) {
+	id := secret.ID.String()
+
+	if secret.IsExpired() {
+		if _, err := h.fileStore.Delete(id); err != nil {
+			logger.Error("Failed to delete expired secret", map[string]interface{}{
+				"error": err.Error(),
+				"id":    id,
+			})
+		}
+		c.JSON(http.StatusGone, gin.H{"error": "Secret has expired"})
+		return
+	}
+
+	response, err := h.decryptAndPrepareSecret(secret)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	if secret.IsBurnAfterReading {
+		deleted, err := h.fileStore.Delete(id)
+		if err != nil {
+			// Returning it anyway would leave a one-time secret readable again
+			logger.Error("Failed to delete burn-after-reading secret", map[string]interface{}{
+				"error": err.Error(),
+				"id":    id,
+			})
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to get secret"})
+			return
+		}
+		if !deleted {
+			// Another request read and deleted it first
+			c.JSON(http.StatusNotFound, gin.H{"error": "Secret not found"})
+			return
+		}
+	}
+
+	c.JSON(http.StatusOK, response)
+}
+
 // GetSecret retrieves a secret by ID
 func (h *SecretAPIHandler) GetSecret(c *gin.Context) {
 	id := c.Param("id")
@@ -253,19 +282,11 @@ func (h *SecretAPIHandler) GetSecret(c *gin.Context) {
 		return
 	}
 
-	// Verify captcha
-	resp, err := h.captchaClient.Verify(req.CaptchaToken, c.ClientIP())
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to verify captcha"})
-		return
-	}
-	if !resp.Success {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid captcha"})
+	if !h.captchaOK(c, req.CaptchaToken) {
 		return
 	}
 
-	// Get secret
-	secret, err := h.fileStore.Get(id)
+	secret, err := h.fileStore.Get(strings.ToLower(id))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to get secret"})
 		return
@@ -275,36 +296,7 @@ func (h *SecretAPIHandler) GetSecret(c *gin.Context) {
 		return
 	}
 
-	// Check if secret is expired
-	if secret.IsExpired() {
-		if err := h.fileStore.Delete(id); err != nil {
-			logger.Error("Failed to delete expired secret", map[string]interface{}{
-				"error": err.Error(),
-				"id":    id,
-			})
-		}
-		c.JSON(http.StatusGone, gin.H{"error": "Secret has expired"})
-		return
-	}
-
-	// Prepare the response
-	response, err := h.decryptAndPrepareSecret(secret)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-
-	// Delete the secret if it's burn-after-reading
-	if secret.IsBurnAfterReading {
-		if err := h.fileStore.Delete(secret.ID.String()); err != nil {
-			logger.Error("Failed to delete burn-after-reading secret", map[string]interface{}{
-				"error": err.Error(),
-				"id":    secret.ID,
-			})
-		}
-	}
-
-	c.JSON(http.StatusOK, response)
+	h.serveSecret(c, secret)
 }
 
 // GetSecretByName retrieves a secret by custom name
@@ -315,8 +307,8 @@ func (h *SecretAPIHandler) GetSecretByName(c *gin.Context) {
 		return
 	}
 
-	// Validate name format (alphanumeric only)
-	if !models.CustomNameRegex.MatchString(name) {
+	// No minimum length here, so secrets named before the minimum existed can still be opened
+	if !models.CustomNameRegex.MatchString(name) || len(name) > models.MaxCustomNameLength {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Secret name can only contain letters and numbers (A-Z, a-z, 0-9)"})
 		return
 	}
@@ -327,18 +319,10 @@ func (h *SecretAPIHandler) GetSecretByName(c *gin.Context) {
 		return
 	}
 
-	// Verify captcha
-	resp, err := h.captchaClient.Verify(req.CaptchaToken, c.ClientIP())
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to verify captcha"})
-		return
-	}
-	if !resp.Success {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid captcha"})
+	if !h.captchaOK(c, req.CaptchaToken) {
 		return
 	}
 
-	// Get secret by name
 	secret, err := h.fileStore.GetByCustomName(name)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to get secret"})
@@ -349,34 +333,5 @@ func (h *SecretAPIHandler) GetSecretByName(c *gin.Context) {
 		return
 	}
 
-	// Check if secret is expired
-	if secret.IsExpired() {
-		if err := h.fileStore.Delete(secret.ID.String()); err != nil {
-			logger.Error("Failed to delete expired secret", map[string]interface{}{
-				"error": err.Error(),
-				"id":    secret.ID,
-			})
-		}
-		c.JSON(http.StatusGone, gin.H{"error": "Secret has expired"})
-		return
-	}
-
-	// Prepare the response
-	response, err := h.decryptAndPrepareSecret(secret)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-
-	// Delete the secret if it's burn-after-reading
-	if secret.IsBurnAfterReading {
-		if err := h.fileStore.Delete(secret.ID.String()); err != nil {
-			logger.Error("Failed to delete burn-after-reading secret", map[string]interface{}{
-				"error": err.Error(),
-				"id":    secret.ID,
-			})
-		}
-	}
-
-	c.JSON(http.StatusOK, response)
+	h.serveSecret(c, secret)
 }

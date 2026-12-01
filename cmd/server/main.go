@@ -22,6 +22,12 @@ import (
 	"secrets-share/internal/storage/redis"
 )
 
+// exampleServerKey is the placeholder from .env.example; it must never protect real secrets.
+const exampleServerKey = "development_encryption_key_replace_in_production"
+
+// maxRequestBytes is far above any valid request (secrets are capped at a few hundred bytes).
+const maxRequestBytes = 16 << 10
+
 func getRateLimits(c *gin.Context, cfg *config.Config) (int, int) {
 	route := c.FullPath()
 
@@ -139,7 +145,14 @@ func main() {
 	}
 
 	// Initialize encryptor
-	encryptor := encryption.NewEncryptor(os.Getenv("SERVER_ENCRYPTION_KEY"))
+	serverKey := os.Getenv("SERVER_ENCRYPTION_KEY")
+	if cfg.Security.ServerSideEncryption {
+		if serverKey == "" || (cfg.Server.Env == "production" && serverKey == exampleServerKey) {
+			logger.Error("SERVER_ENCRYPTION_KEY must be set to a private random value when server_side_encryption is enabled", nil)
+			os.Exit(1)
+		}
+	}
+	encryptor := encryption.NewEncryptor(serverKey)
 
 	// Initialize Turnstile client
 	turnstileClient := captcha.NewTurnstileClient(os.Getenv("CAPTCHA_SECRET_KEY"))
@@ -158,8 +171,18 @@ func main() {
 
 	// Initialize Gin router
 	router := gin.New()
+	// Only our own proxy may set the client IP; otherwise anyone can fake X-Forwarded-For
+	// and get a fresh rate limit on every request.
+	if err := router.SetTrustedProxies(cfg.Server.TrustedProxies); err != nil {
+		logger.Error("Failed to set trusted proxies", err)
+		os.Exit(1)
+	}
 	router.Use(logger.GinLogger())
 	router.Use(gin.Recovery())
+	router.Use(func(c *gin.Context) {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxRequestBytes)
+		c.Next()
+	})
 
 	// CORS middleware
 	router.Use(func(c *gin.Context) {
@@ -289,8 +312,12 @@ func main() {
 
 	// Start HTTP server
 	srv := &http.Server{
-		Addr:    fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port),
-		Handler: router,
+		Addr:              fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port),
+		Handler:           router,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second, // captcha verification alone may take up to 10s
+		IdleTimeout:       60 * time.Second,
 	}
 
 	// Start server in a goroutine

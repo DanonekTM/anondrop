@@ -71,11 +71,8 @@ func setupTestEnvironment(t *testing.T) (*gin.Engine, *SecretAPIHandler, *MockTu
 			ServerSideEncryption: true,
 		},
 		Secrets: config.SecretsConfig{
-			MaxSizeBytes:         500,
-			StoragePath:          testDir,
-			MaxExpiryDays:        7,
-			DefaultExpiryMinutes: 60,
-			MaxCustomNameLength:  32,
+			MaxSizeBytes: 500,
+			StoragePath:  testDir,
 		},
 	}
 
@@ -125,7 +122,7 @@ func TestCreateSecret(t *testing.T) {
 
 		reqBody := APICreateSecretRequest{
 			EncryptedContent: encryptedContent,
-			CustomName:       "test123", // Valid alphanumeric name
+			CustomName:       "test123456", // Valid alphanumeric name
 			CaptchaToken:     "valid-token",
 		}
 
@@ -258,7 +255,7 @@ func TestGetSecretByName(t *testing.T) {
 	// Create a test secret first
 	secret := &models.Secret{
 		ID:         uuid.New(),
-		CustomName: "test123", // Valid alphanumeric name
+		CustomName: "test123456", // Valid alphanumeric name
 		CreatedAt:  time.Now(),
 	}
 
@@ -428,4 +425,92 @@ func TestServerSideEncryption(t *testing.T) {
 			assert.Equal(t, encryptedContent.IV, viewResponse.EncryptedContent.IV)
 		})
 	}
+}
+
+// postJSON sends body to path and returns the response recorder.
+func postJSON(t *testing.T, router *gin.Engine, path string, body interface{}) *httptest.ResponseRecorder {
+	jsonData, err := json.Marshal(body)
+	assert.NoError(t, err)
+	req := httptest.NewRequest("POST", path, bytes.NewBuffer(jsonData))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	return w
+}
+
+func validContent() models.EncryptedContent {
+	return models.EncryptedContent{
+		Encrypted: base64.StdEncoding.EncodeToString([]byte("test-data")),
+		Salt:      base64.StdEncoding.EncodeToString([]byte("test-salt")),
+		IV:        base64.StdEncoding.EncodeToString([]byte("test-iv")),
+	}
+}
+
+func TestSecretLifecycleRules(t *testing.T) {
+	router, handler, mockTurnstileClient, cleanup := setupTestEnvironment(t)
+	defer cleanup()
+	mockTurnstileClient.On("Verify", mock.Anything, mock.Anything).Return(&captcha.TurnstileResponse{Success: true}, nil)
+	view := APIViewSecretRequest{CaptchaToken: "valid-token"}
+	one := 1
+
+	t.Run("burn-after-reading secret can be read only once", func(t *testing.T) {
+		w := postJSON(t, router, "/api/secrets", APICreateSecretRequest{EncryptedContent: validContent(), MaxViews: &one, CaptchaToken: "valid-token"})
+		assert.Equal(t, http.StatusOK, w.Code)
+		var created APISecretResponse
+		assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &created))
+
+		assert.Equal(t, http.StatusOK, postJSON(t, router, "/api/secrets/"+created.ID, view).Code)
+		assert.Equal(t, http.StatusNotFound, postJSON(t, router, "/api/secrets/"+created.ID, view).Code)
+	})
+
+	t.Run("expiry is computed by the server from the chosen option", func(t *testing.T) {
+		w := postJSON(t, router, "/api/secrets", APICreateSecretRequest{EncryptedContent: validContent(), ExpiresIn: "1h", CaptchaToken: "valid-token"})
+		assert.Equal(t, http.StatusOK, w.Code)
+		var created APISecretResponse
+		assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &created))
+
+		stored, err := handler.fileStore.Get(created.ID)
+		assert.NoError(t, err)
+		assert.WithinDuration(t, time.Now().Add(time.Hour), *stored.ExpiresAt, 5*time.Second)
+	})
+
+	t.Run("unknown expiry option is rejected", func(t *testing.T) {
+		w := postJSON(t, router, "/api/secrets", APICreateSecretRequest{EncryptedContent: validContent(), ExpiresIn: "5y", CaptchaToken: "valid-token"})
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+	})
+
+	t.Run("short custom name is rejected", func(t *testing.T) {
+		w := postJSON(t, router, "/api/secrets", APICreateSecretRequest{EncryptedContent: validContent(), CustomName: "abc", CaptchaToken: "valid-token"})
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+	})
+
+	t.Run("expired secret returns 410 and is deleted", func(t *testing.T) {
+		past := time.Now().Add(-time.Minute)
+		secret := &models.Secret{ID: uuid.New(), CreatedAt: time.Now().Add(-time.Hour), ExpiresAt: &past}
+		assert.NoError(t, handler.fileStore.Store(secret))
+
+		assert.Equal(t, http.StatusGone, postJSON(t, router, "/api/secrets/"+secret.ID.String(), view).Code)
+		stored, err := handler.fileStore.Get(secret.ID.String())
+		assert.NoError(t, err)
+		assert.Nil(t, stored)
+	})
+
+	t.Run("unopened burn-after-reading secret expires after the max lifetime", func(t *testing.T) {
+		secret := &models.Secret{ID: uuid.New(), CreatedAt: time.Now().Add(-models.MaxLifetime - time.Minute), IsBurnAfterReading: true}
+		assert.True(t, secret.IsExpired())
+	})
+}
+
+func TestCaptchaDisabled(t *testing.T) {
+	router, handler, mockTurnstileClient, cleanup := setupTestEnvironment(t)
+	defer cleanup()
+	handler.config.Security.EnableCaptcha = false
+
+	w := postJSON(t, router, "/api/secrets", APICreateSecretRequest{EncryptedContent: validContent()})
+	assert.Equal(t, http.StatusOK, w.Code)
+	var created APISecretResponse
+	assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &created))
+
+	assert.Equal(t, http.StatusOK, postJSON(t, router, "/api/secrets/"+created.ID, APIViewSecretRequest{}).Code)
+	mockTurnstileClient.AssertNotCalled(t, "Verify", mock.Anything, mock.Anything)
 }
