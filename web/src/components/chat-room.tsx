@@ -615,8 +615,8 @@ export function ChatRoom({ roomId }: { roomId: string }) {
           void sendMessage();
         }}
       >
-        {/* The send button stretches to the textarea's height */}
-        <div className="flex items-stretch gap-2">
+        {/* One box: the text field and the Send button inside it, one focus outline around both */}
+        <div className="flex items-end gap-2 rounded-lg border border-input bg-background p-1.5 focus-within:ring-2 focus-within:ring-ring">
           <Textarea
             value={text}
             onChange={(e) => setText(e.target.value)}
@@ -627,12 +627,13 @@ export function ChatRoom({ roomId }: { roomId: string }) {
               }
             }}
             maxLength={MAX_TEXT}
-            rows={2}
+            rows={1}
             placeholder="Write a message"
             aria-label="Message"
-            className="flex-1 min-h-[2.5rem] resize-none"
+            // grows with the text where the browser supports field-sizing; otherwise one line that scrolls
+            className="flex-1 min-h-9 max-h-40 resize-none border-0 bg-transparent px-2 py-2 [field-sizing:content] focus-visible:ring-0 focus-visible:ring-offset-0"
           />
-          <Button type="submit" disabled={!text.trim() || reconnecting} className="h-auto w-12 px-0 flex-shrink-0">
+          <Button type="submit" size="icon" disabled={!text.trim() || reconnecting} className="h-9 w-9 flex-shrink-0">
             <Send className="h-4 w-4" />
             <span className="sr-only">Send</span>
           </Button>
