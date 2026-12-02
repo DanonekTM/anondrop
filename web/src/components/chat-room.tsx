@@ -505,7 +505,7 @@ export function ChatRoom({ roomId }: { roomId: string }) {
   return (
     <>
       {evacuateBar}
-      <Card className="shadow-lg border-2 flex flex-col h-[calc(100dvh-13rem)] md:h-[calc(100dvh-14rem)] min-h-[24rem]">
+      <Card className="shadow-lg border-2 flex flex-col h-[calc(100dvh-17rem)] md:h-[calc(100dvh-19rem)] min-h-[24rem]">
       <div className="p-4 border-b space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center text-sm text-muted-foreground">
@@ -609,13 +609,14 @@ export function ChatRoom({ roomId }: { roomId: string }) {
       </div>
 
       <form
-        className="p-4 border-t flex items-end gap-2"
+        className="p-4 border-t"
         onSubmit={(e) => {
           e.preventDefault();
           void sendMessage();
         }}
       >
-        <div className="flex-1">
+        {/* The send button stretches to the textarea's height */}
+        <div className="flex items-stretch gap-2">
           <Textarea
             value={text}
             onChange={(e) => setText(e.target.value)}
@@ -629,16 +630,16 @@ export function ChatRoom({ roomId }: { roomId: string }) {
             rows={2}
             placeholder="Write a message"
             aria-label="Message"
-            className="min-h-[2.5rem] resize-none"
+            className="flex-1 min-h-[2.5rem] resize-none"
           />
-          <p className="text-xs text-muted-foreground text-right mt-1">
-            {text.length}/{MAX_TEXT}
-          </p>
+          <Button type="submit" disabled={!text.trim() || reconnecting} className="h-auto w-12 px-0 flex-shrink-0">
+            <Send className="h-4 w-4" />
+            <span className="sr-only">Send</span>
+          </Button>
         </div>
-        <Button type="submit" size="icon" disabled={!text.trim() || reconnecting} className="mb-5">
-          <Send className="h-4 w-4" />
-          <span className="sr-only">Send</span>
-        </Button>
+        <p className="text-xs text-muted-foreground text-right mt-1">
+          {text.length}/{MAX_TEXT}
+        </p>
       </form>
 
       <Dialog open={pwDialog} onOpenChange={setPwDialog}>
