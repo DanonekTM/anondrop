@@ -65,7 +65,7 @@ const END_TEXT: Record<EndReason, string> = {
   idle: "The room was deleted because no one wrote anything for a while.",
   lifetime: "The room reached its maximum lifetime and was deleted.",
   deleted: "The admin deleted the room.",
-  left: "You left the room, or it was opened in another tab.",
+  left: "This room was opened in another tab, so this one was disconnected.",
   not_found: "This room doesn't exist anymore.",
   password_changed: "The room password changed. Ask the admin for the new one.",
   kicked: "The admin removed you from the room.",
@@ -158,7 +158,7 @@ export function ChatRoom({ roomId }: { roomId: string }) {
   const [entries, setEntries] = useState<Entry[]>([]);
   const [reconnecting, setReconnecting] = useState(false);
   const [text, setText] = useState("");
-  const [confirming, setConfirming] = useState<"leave" | "clear">();
+  const [confirmClear, setConfirmClear] = useState(false);
   const [pwDialog, setPwDialog] = useState(false);
   const [kickTarget, setKickTarget] = useState<Member>();
   // Deadlines in this device's clock, built from the durations the server sends.
@@ -366,17 +366,10 @@ export function ChatRoom({ roomId }: { roomId: string }) {
     clientRef.current?.clear();
     deleteTranscript(roomId);
     setEntries([system("You cleared the chat")]);
-    setConfirming(undefined);
+    setConfirmClear(false);
   };
 
-  const leave = () => {
-    const wasAdmin = me?.isAdmin;
-    clientRef.current?.leave();
-    setConfirming(undefined);
-    end(wasAdmin ? "You deleted the room. Everything in it is gone." : "You left the room.");
-  };
-
-  // Panic exit: one click, no confirm. Leave (admin: deletes the room), wipe, go.
+  // The only way out: one click, no confirm. Leave (admin: deletes the room), wipe, go.
   const evacuate = () => {
     clientRef.current?.leave();
     clientRef.current = undefined;
@@ -390,9 +383,13 @@ export function ChatRoom({ roomId }: { roomId: string }) {
       <ButtonWithInfo
         variant="destructive"
         onClick={evacuate}
-        info={`Leaves instantly and wipes everything this chat stored in this browser, then sends you to Google. It can't erase your browser history, clipboard, screenshots or what others saw.${me?.isAdmin ? " As admin, this deletes the room for everyone." : ""}`}
+        info={
+          me?.isAdmin
+            ? "Deletes the group and everything in it for everyone, at once and without asking. Then wipes everything this chat stored in this browser and sends you to Google. It can't erase your browser history, clipboard, screenshots or what others saw."
+            : "Leaves instantly and wipes everything this chat stored in this browser, then sends you to Google. It can't erase your browser history, clipboard, screenshots or what others saw."
+        }
       >
-        Evacuate
+        {me?.isAdmin ? "Delete group" : "Evacuate"}
       </ButtonWithInfo>
     </div>
   );
@@ -517,34 +514,22 @@ export function ChatRoom({ roomId }: { roomId: string }) {
             </span>
             <InfoTip content="Up to 5 people, including the admin." />
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {me?.isAdmin ? (
-              <>
-                <ButtonWithInfo
-                  onClick={() => setPwDialog(true)}
-                  info="New people will need the new password. People already here stay connected."
-                >
-                  Change password
-                </ButtonWithInfo>
-                <ButtonWithInfo
-                  onClick={() => setConfirming("clear")}
-                  info="Deletes all messages from everyone's screen. It can't undo screenshots or copies."
-                >
-                  Clear chat
-                </ButtonWithInfo>
-                <ButtonWithInfo
-                  onClick={() => setConfirming("leave")}
-                  info="Deletes the room and everything in it for everyone."
-                >
-                  Leave group
-                </ButtonWithInfo>
-              </>
-            ) : (
-              <Button type="button" variant="outline" size="sm" onClick={() => setConfirming("leave")}>
-                Leave
-              </Button>
-            )}
-          </div>
+          {me?.isAdmin && (
+            <div className="flex flex-wrap items-center gap-2">
+              <ButtonWithInfo
+                onClick={() => setPwDialog(true)}
+                info="New people will need the new password. People already here stay connected."
+              >
+                Change password
+              </ButtonWithInfo>
+              <ButtonWithInfo
+                onClick={() => setConfirmClear(true)}
+                info="Deletes all messages from everyone's screen. It can't undo screenshots or copies."
+              >
+                Clear chat
+              </ButtonWithInfo>
+            </div>
+          )}
         </div>
         <ul className="flex flex-wrap gap-2 text-sm" aria-label="People in this room">
           {members.map((m) => (
@@ -683,30 +668,21 @@ export function ChatRoom({ roomId }: { roomId: string }) {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={confirming !== undefined} onOpenChange={(o) => !o && setConfirming(undefined)}>
+      <Dialog open={confirmClear} onOpenChange={setConfirmClear}>
         <DialogContent className="w-[calc(100%-2rem)] sm:max-w-md mx-auto">
           <DialogHeader className="!text-left">
-            <DialogTitle>
-              {confirming === "clear"
-                ? "Clear the chat for everyone?"
-                : me?.isAdmin
-                  ? "Delete the room for everyone?"
-                  : "Leave the room?"}
-            </DialogTitle>
+            <DialogTitle>Clear the chat for everyone?</DialogTitle>
             <DialogDescription className="text-left">
-              {confirming === "clear"
-                ? "Every message disappears from everyone's screen, including their saved copy. It can't undo screenshots or copies, and the room stays open."
-                : me?.isAdmin
-                  ? "You're the admin, so leaving deletes the room and everything in it for everyone. This can't be undone."
-                  : "Your seat is freed and the others see that you left. You'd need the password to come back."}
+              Every message disappears from everyone&apos;s screen, including their saved copy. It can&apos;t undo
+              screenshots or copies, and the room stays open.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter className="gap-2">
-            <Button variant="outline" onClick={() => setConfirming(undefined)}>
+            <Button variant="outline" onClick={() => setConfirmClear(false)}>
               Cancel
             </Button>
-            <Button variant="destructive" onClick={confirming === "clear" ? clearChat : leave}>
-              {confirming === "clear" ? "Clear chat" : me?.isAdmin ? "Delete room" : "Leave"}
+            <Button variant="destructive" onClick={clearChat}>
+              Clear chat
             </Button>
           </DialogFooter>
         </DialogContent>
