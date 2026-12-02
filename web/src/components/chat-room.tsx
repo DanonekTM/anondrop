@@ -3,12 +3,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { toast } from "sonner";
-import { Eye, EyeOff, Send, X } from "lucide-react";
+import { X } from "lucide-react";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
 import {
   Dialog,
   DialogContent,
@@ -18,10 +15,11 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { ButtonWithInfo, InfoTip } from "@/components/info-tip";
-import { CHAT_NAME_MAX, CHAT_PASSWORD_MIN, PASSWORD_TIP } from "@/components/create-chat";
+import { ChatComposer, MAX_TEXT } from "@/components/chat-composer";
+import { ChatJoinForm } from "@/components/chat-join-form";
+import { NewPasswordForm } from "@/components/new-password-form";
 import { chatSocketUrl } from "@/lib/api";
 import { cn, formatTimeLeft } from "@/lib/utils";
-import { normalizeAdminKey } from "@/lib/chat-crypto";
 import {
   ChatClient,
   ChatJoinError,
@@ -47,7 +45,6 @@ import {
   type Transcript,
 } from "@/lib/chat-storage";
 
-const MAX_TEXT = 4000;
 const MAX_MEMBERS = 5;
 
 const JOIN_ERRORS: Record<ChatJoinErrorCode, string> = {
@@ -72,71 +69,6 @@ const END_TEXT: Record<EndReason, string> = {
   network: "Lost the connection to the room.",
 };
 
-// New password + confirm, shared by Change password and Kick.
-function NewPasswordForm({ submitLabel, onSubmit, onCancel }: {
-  submitLabel: string;
-  onSubmit: (password: string) => Promise<void>;
-  onCancel: () => void;
-}) {
-  const [password, setPassword] = useState("");
-  const [confirm, setConfirm] = useState("");
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (password.length < CHAT_PASSWORD_MIN) return setError(`Use at least ${CHAT_PASSWORD_MIN} characters`);
-    if (password !== confirm) return setError("Passwords don't match");
-    setBusy(true);
-    setError("");
-    try {
-      await onSubmit(password);
-    } catch {
-      setError("Not connected. Try again in a moment.");
-      setBusy(false);
-    }
-  };
-
-  return (
-    <form onSubmit={submit} className="space-y-4">
-      <div className="space-y-2">
-        <Label htmlFor="new-password">New password</Label>
-        <Input
-          id="new-password"
-          type="password"
-          autoComplete="new-password"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          placeholder={`At least ${CHAT_PASSWORD_MIN} characters`}
-        />
-      </div>
-      <div className="space-y-2">
-        <Label htmlFor="new-password-confirm">Confirm new password</Label>
-        <Input
-          id="new-password-confirm"
-          type="password"
-          autoComplete="new-password"
-          value={confirm}
-          onChange={(e) => setConfirm(e.target.value)}
-        />
-      </div>
-      {error && (
-        <p role="alert" className="text-sm text-destructive">
-          {error}
-        </p>
-      )}
-      <DialogFooter className="gap-2">
-        <Button type="button" variant="outline" onClick={onCancel} disabled={busy}>
-          Cancel
-        </Button>
-        <Button type="submit" variant="destructive" disabled={busy}>
-          {busy ? "Working..." : submitLabel}
-        </Button>
-      </DialogFooter>
-    </form>
-  );
-}
-
 type Phase =
   | { kind: "join" }
   | { kind: "connecting" }
@@ -147,17 +79,12 @@ export function ChatRoom({ roomId }: { roomId: string }) {
   const [phase, setPhase] = useState<Phase>({ kind: "join" });
   // ChatRoom only renders in the browser (the room ID comes from the URL fragment).
   const [hasSession, setHasSession] = useState(() => Boolean(loadSessionToken(roomId)));
-  const [name, setName] = useState("");
-  const [password, setPassword] = useState("");
-  const [showPassword, setShowPassword] = useState(false);
-  const [adminKeyInput, setAdminKeyInput] = useState("");
   const [joinError, setJoinError] = useState("");
 
   const [me, setMe] = useState<{ seat: string; isAdmin: boolean; name: string }>();
   const [members, setMembers] = useState<Member[]>([]);
   const [entries, setEntries] = useState<Entry[]>([]);
   const [reconnecting, setReconnecting] = useState(false);
-  const [text, setText] = useState("");
   const [confirmClear, setConfirmClear] = useState(false);
   const [pwDialog, setPwDialog] = useState(false);
   const [kickTarget, setKickTarget] = useState<Member>();
@@ -290,8 +217,6 @@ export function ChatRoom({ roomId }: { roomId: string }) {
         setMembers(w.members);
         // A reload brings back this tab's own copy; a fresh join starts empty.
         setEntries(saved?.entries.length ? saved.entries : [system("You joined")]);
-        setPassword("");
-        setAdminKeyInput("");
         setPhase({ kind: "chat" });
       } catch (err) {
         if (clientRef.current !== client) return;
@@ -332,29 +257,17 @@ export function ChatRoom({ roomId }: { roomId: string }) {
     return () => clearInterval(t);
   }, [phase.kind]);
 
-  const submitJoin = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!password) return setJoinError("Enter the room password.");
-    if (!hasSession && !name.trim()) return setJoinError("Enter your name.");
-    let adminKey: string | undefined;
-    if (adminKeyInput.trim()) {
-      adminKey = normalizeAdminKey(adminKeyInput) ?? undefined;
-      if (!adminKey) return setJoinError("That doesn't look like an admin key (ADM-XXXX-XXXX-XXXX-XXXX-XXXX).");
-    }
-    void join({ password, name: hasSession ? undefined : name.trim(), adminKey });
-  };
-
-  const sendMessage = async () => {
-    const body = text.trim();
+  const sendMessage = async (body: string): Promise<boolean> => {
     const client = clientRef.current;
-    if (!body || !client || !me || body.length > MAX_TEXT) return;
+    if (!client || !me) return false;
     try {
       await client.send(body);
-      setText("");
       setEntries((es) => [...es, { kind: "msg", seat: me.seat, name: me.name, text: body, ts: Date.now(), mine: true }]);
       activity();
+      return true;
     } catch {
       toast.error("Not connected. Your message wasn't sent.");
+      return false;
     }
   };
 
@@ -423,88 +336,13 @@ export function ChatRoom({ roomId }: { roomId: string }) {
     return (
       <>
         {evacuateBar}
-        <Card className="p-8 shadow-lg border-2">
-        <form onSubmit={submitJoin} className="space-y-6">
-          <div>
-            <h1 className="text-xl font-semibold">Join private chat</h1>
-            <p className="text-sm text-muted-foreground mt-1">
-              {hasSession
-                ? "Enter the password again to get back into the room. If the admin changed it, you need the new one."
-                : "You'll only see messages sent after you join."}
-            </p>
-          </div>
-
-          {!hasSession && (
-            <div className="space-y-2">
-              <Label htmlFor="join-name">Your name</Label>
-              <Input
-                id="join-name"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                maxLength={CHAT_NAME_MAX}
-                autoComplete="off"
-                disabled={connecting}
-              />
-            </div>
-          )}
-
-          <div className="space-y-2">
-            <div className="flex items-center">
-              <Label htmlFor="join-password">Room password</Label>
-              <InfoTip content={PASSWORD_TIP} />
-            </div>
-            <div className="relative">
-              <Input
-                id="join-password"
-                type={showPassword ? "text" : "password"}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                autoComplete="off"
-                disabled={connecting}
-              />
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                className="absolute right-0 top-0 h-full px-3 hover:bg-transparent"
-                onClick={() => setShowPassword(!showPassword)}
-              >
-                {showPassword ? <EyeOff className="h-4 w-4 text-muted-foreground" /> : <Eye className="h-4 w-4 text-muted-foreground" />}
-                <span className="sr-only">{showPassword ? "Hide password" : "Show password"}</span>
-              </Button>
-            </div>
-          </div>
-
-          {!hasSession && (
-            <div className="space-y-2">
-              <div className="flex items-center">
-                <Label htmlFor="join-admin-key">Admin key (optional)</Label>
-                <InfoTip content="Only for the room's creator. Leave empty to join as a member." />
-              </div>
-              <Input
-                id="join-admin-key"
-                value={adminKeyInput}
-                onChange={(e) => setAdminKeyInput(e.target.value)}
-                placeholder="ADM-XXXX-XXXX-XXXX-XXXX-XXXX"
-                autoComplete="off"
-                spellCheck={false}
-                className="font-mono"
-                disabled={connecting}
-              />
-            </div>
-          )}
-
-          {joinError && (
-            <p role="alert" className="text-sm text-destructive">
-              {joinError}
-            </p>
-          )}
-
-          <Button type="submit" className="w-full" disabled={connecting}>
-            {connecting ? "Joining..." : "Join"}
-          </Button>
-        </form>
-        </Card>
+        <ChatJoinForm
+          hasSession={hasSession}
+          connecting={connecting}
+          error={joinError}
+          onError={setJoinError}
+          onJoin={(o) => void join(o)}
+        />
       </>
     );
   }
@@ -617,40 +455,7 @@ export function ChatRoom({ roomId }: { roomId: string }) {
         <div ref={bottomRef} />
       </div>
 
-      <form
-        className="p-4 border-t"
-        onSubmit={(e) => {
-          e.preventDefault();
-          void sendMessage();
-        }}
-      >
-        {/* One box: the text field and the Send button inside it, one focus outline around both */}
-        <div className="flex items-end gap-2 rounded-lg border border-input bg-background p-1.5 focus-within:ring-2 focus-within:ring-ring">
-          <Textarea
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                void sendMessage();
-              }
-            }}
-            maxLength={MAX_TEXT}
-            rows={1}
-            placeholder="Write a message"
-            aria-label="Message"
-            // grows with the text where the browser supports field-sizing; otherwise one line that scrolls
-            className="flex-1 min-h-9 max-h-40 resize-none border-0 bg-transparent px-2 py-2 [field-sizing:content] focus-visible:ring-0 focus-visible:ring-offset-0"
-          />
-          <Button type="submit" size="icon" disabled={!text.trim() || reconnecting} className="h-9 w-9 flex-shrink-0">
-            <Send className="h-4 w-4" />
-            <span className="sr-only">Send</span>
-          </Button>
-        </div>
-        <p className="text-xs text-muted-foreground text-right mt-1">
-          {text.length}/{MAX_TEXT}
-        </p>
-      </form>
+      <ChatComposer disabled={reconnecting} onSend={sendMessage} />
 
       <Dialog open={pwDialog} onOpenChange={setPwDialog}>
         <DialogContent className="w-[calc(100%-2rem)] sm:max-w-md mx-auto">
