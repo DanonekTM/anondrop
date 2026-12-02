@@ -151,6 +151,9 @@ func (f frame) tooBig() bool {
 //	admin: clear; password{salt,wrappedKey,joinToken}; kick{seat,data=K2 wrapped under K, + password fields}
 //	server pushes joined/left/msg/cleared/password_changed/kicked{seat,data}/removed/destroyed
 func (h *ChatHandler) Socket(c *gin.Context) {
+	// Browsers always send Origin, so a foreign page is refused. Non-browser clients
+	// may omit it and are let through: access is proven by the password in the
+	// handshake, not by cookies, so a cross-site socket gains nothing.
 	conn, err := websocket.Accept(c.Writer, c.Request, &websocket.AcceptOptions{OriginPatterns: h.origins})
 	if err != nil {
 		return // Accept already wrote the HTTP error
