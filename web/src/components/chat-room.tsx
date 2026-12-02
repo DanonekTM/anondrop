@@ -18,7 +18,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { InfoTip } from "@/components/info-tip";
-import { CHAT_NAME_MAX, PASSWORD_TIP } from "@/components/create-chat";
+import { CHAT_NAME_MAX, CHAT_PASSWORD_MIN, PASSWORD_TIP } from "@/components/create-chat";
 import { chatSocketUrl } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { normalizeAdminKey } from "@/lib/chat-crypto";
@@ -65,6 +65,7 @@ const END_TEXT: Record<EndReason, string> = {
   deleted: "The admin deleted the room.",
   left: "You left the room, or it was opened in another tab.",
   not_found: "This room doesn't exist anymore.",
+  password_changed: "The room password changed. Ask the admin for the new one.",
   network: "Lost the connection to the room.",
 };
 
@@ -90,6 +91,8 @@ export function ChatRoom({ roomId }: { roomId: string }) {
   const [reconnecting, setReconnecting] = useState(false);
   const [text, setText] = useState("");
   const [confirming, setConfirming] = useState<"leave" | "clear">();
+  const [pwDialog, setPwDialog] = useState(false);
+  const [newPw, setNewPw] = useState({ password: "", confirm: "", error: "", busy: false });
 
   const clientRef = useRef<ChatClient | undefined>(undefined);
   const membersRef = useRef<Member[]>([]);
@@ -131,6 +134,9 @@ export function ChatRoom({ roomId }: { roomId: string }) {
           deleteTranscript(roomId); // at once, so a reload right now can't bring the messages back
           setEntries([system("Chat cleared by admin")]);
           break;
+        case "password_changed":
+          setEntries((es) => [...es, system("The room password was changed")]);
+          break;
         case "error":
           if (e.code === "too_long") toast.error(`Messages can be at most ${MAX_TEXT} characters.`);
           break;
@@ -142,7 +148,18 @@ export function ChatRoom({ roomId }: { roomId: string }) {
           setMe((m) => m && { ...m, isAdmin: e.welcome.isAdmin });
           break;
         case "ended":
-          end(END_TEXT[e.reason]);
+          if (e.reason === "password_changed") {
+            // Not the end: the seat is held, and the new password brings back seat and saved chat.
+            clientRef.current?.close();
+            clientRef.current = undefined;
+            setEntries([]);
+            setMembers([]);
+            setMe(undefined);
+            setReconnecting(false);
+            setHasSession(true);
+            setJoinError(END_TEXT.password_changed);
+            setPhase({ kind: "join" });
+          } else end(END_TEXT[e.reason]);
           break;
       }
     },
@@ -238,6 +255,22 @@ export function ChatRoom({ roomId }: { roomId: string }) {
     }
   };
 
+  const changePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (newPw.password.length < CHAT_PASSWORD_MIN)
+      return setNewPw((p) => ({ ...p, error: `Use at least ${CHAT_PASSWORD_MIN} characters` }));
+    if (newPw.password !== newPw.confirm) return setNewPw((p) => ({ ...p, error: "Passwords don't match" }));
+    setNewPw((p) => ({ ...p, busy: true, error: "" }));
+    try {
+      await clientRef.current?.changePassword(newPw.password);
+      setPwDialog(false);
+      setNewPw({ password: "", confirm: "", error: "", busy: false });
+      toast.success("Password changed. Share the new one only with people who should be able to join.");
+    } catch {
+      setNewPw((p) => ({ ...p, busy: false, error: "Not connected. Try again in a moment." }));
+    }
+  };
+
   const clearChat = () => {
     clientRef.current?.clear();
     deleteTranscript(roomId);
@@ -273,7 +306,7 @@ export function ChatRoom({ roomId }: { roomId: string }) {
             <h1 className="text-xl font-semibold">Join private chat</h1>
             <p className="text-sm text-muted-foreground mt-1">
               {hasSession
-                ? "Enter the password again to get back into the room."
+                ? "Enter the password again to get back into the room. If the admin changed it, you need the new one."
                 : "You'll only see messages sent after you join."}
             </p>
           </div>
@@ -367,6 +400,14 @@ export function ChatRoom({ roomId }: { roomId: string }) {
           <div className="flex items-center gap-3">
             {me?.isAdmin && (
               <div className="flex items-center">
+                <Button type="button" variant="outline" size="sm" onClick={() => setPwDialog(true)}>
+                  Change password
+                </Button>
+                <InfoTip content="New people will need the new password. People already here stay connected." />
+              </div>
+            )}
+            {me?.isAdmin && (
+              <div className="flex items-center">
                 <Button type="button" variant="outline" size="sm" onClick={() => setConfirming("clear")}>
                   Clear chat
                 </Button>
@@ -455,6 +496,54 @@ export function ChatRoom({ roomId }: { roomId: string }) {
           <span className="sr-only">Send</span>
         </Button>
       </form>
+
+      <Dialog open={pwDialog} onOpenChange={(o) => !newPw.busy && setPwDialog(o)}>
+        <DialogContent className="w-[calc(100%-2rem)] sm:max-w-md mx-auto">
+          <DialogHeader className="!text-left">
+            <DialogTitle>Change the room password</DialogTitle>
+            <DialogDescription className="text-left">
+              People already here stay connected. Anyone joining, reloading or reconnecting after a drop will need the
+              new password.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={changePassword} className="space-y-4">
+            <div className="space-y-2">
+              <Label htmlFor="new-password">New password</Label>
+              <Input
+                id="new-password"
+                type="password"
+                autoComplete="new-password"
+                value={newPw.password}
+                onChange={(e) => setNewPw((p) => ({ ...p, password: e.target.value }))}
+                placeholder={`At least ${CHAT_PASSWORD_MIN} characters`}
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="new-password-confirm">Confirm new password</Label>
+              <Input
+                id="new-password-confirm"
+                type="password"
+                autoComplete="new-password"
+                value={newPw.confirm}
+                onChange={(e) => setNewPw((p) => ({ ...p, confirm: e.target.value }))}
+              />
+            </div>
+            {newPw.error && (
+              <p role="alert" className="text-sm text-destructive">
+                {newPw.error}
+              </p>
+            )}
+            <DialogFooter className="gap-2">
+              <Button type="button" variant="outline" onClick={() => setPwDialog(false)} disabled={newPw.busy}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={newPw.busy}>
+                {newPw.busy ? "Changing..." : "Change password"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={confirming !== undefined} onOpenChange={(o) => !o && setConfirming(undefined)}>
         <DialogContent className="w-[calc(100%-2rem)] sm:max-w-md mx-auto">

@@ -434,3 +434,41 @@ func TestChatClearOnlyFromAdmin(t *testing.T) {
 	sam.expect("cleared")
 	admin.silent() // last: a timed-out read closes the socket. Neither clear reached the admin.
 }
+
+func TestChatChangePassword(t *testing.T) {
+	srv := chatServer(t, chat.Config{})
+	room := createRoom(t, srv, "1h")
+	admin, _ := enter(t, srv, room, asAdmin("ann"))
+	sam, sw := enter(t, srv, room, asMember("sam"))
+	admin.expect("joined")
+
+	change := map[string]any{"type": "password", "salt": "bmV3c2FsdA==", "wrappedKey": "bmV3d3JhcA==", "joinToken": "new-token"}
+	sam.send(change)
+	if e := sam.expect("error"); e["code"] != "not_admin" {
+		t.Fatalf("got %v", e)
+	}
+	admin.send(change)
+	admin.expect("password_changed")
+	sam.expect("password_changed")
+
+	old := dial(t, srv)
+	old.send(map[string]any{"type": "hello", "roomId": room})
+	old.expect("salt")
+	old.send(map[string]any{"type": "auth", "joinToken": tJoin})
+	old.expectClose(StatusNotFound)
+
+	fresh := dial(t, srv)
+	fresh.send(map[string]any{"type": "hello", "roomId": room})
+	if s := fresh.expect("salt"); s["salt"] != "bmV3c2FsdA==" {
+		t.Fatalf("salt %v", s)
+	}
+	fresh.send(map[string]any{"type": "auth", "joinToken": "new-token"})
+	if k := fresh.expect("key"); k["wrappedKey"] != "bmV3d3JhcA==" {
+		t.Fatalf("key %v", k)
+	}
+
+	sam.send(map[string]any{"type": "msg", "data": "after change"})
+	if m := admin.expect("msg"); m["seat"] != sw["seat"] {
+		t.Fatalf("got %v", m)
+	}
+}

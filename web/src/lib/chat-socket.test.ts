@@ -7,6 +7,7 @@ import {
   nameFingerprint,
   open,
   seal,
+  unwrapRoomKey,
   wrapRoomKey,
   type RoomKey,
 } from "./chat-crypto";
@@ -43,6 +44,11 @@ class FakeServer {
     if (f.type === "auth") {
       if (f.joinToken !== this.joinToken) return s.serverClose(4404, "not found");
       return s.push({ type: "key", wrappedKey: this.wrappedKey });
+    }
+    if (f.type === "password") {
+      [this.salt, this.wrappedKey, this.joinToken] = [f.salt as string, f.wrappedKey as string, f.joinToken as string];
+      for (const sock of this.sockets) sock.push({ type: "password_changed" });
+      return;
     }
     if (f.type === "join") {
       const held = this.members.find((m) => f.sessionToken && m.token === f.sessionToken);
@@ -294,5 +300,46 @@ describe("ChatClient live", () => {
     client.close();
     await new Promise((r) => setTimeout(r, 30));
     expect(server.sockets).toHaveLength(1);
+  });
+});
+
+describe("ChatClient password change", () => {
+  const NEW = "a brand new password";
+
+  it("rewraps K under the new password without sending it", async () => {
+    const { server, client } = setup();
+    await client.join({ password: PASSWORD, name: "Ann", adminKey: "ADM-X" });
+
+    await client.changePassword(NEW);
+    await until(() => server.received.some((f) => f.type === "password"));
+
+    const f = server.received.find((f) => f.type === "password")!;
+    expect(JSON.stringify(f)).not.toContain(NEW);
+    const d = await deriveFromPassword(NEW, f.salt as string);
+    expect(f.joinToken).toBe(d.joinToken);
+    const k2 = await unwrapRoomKey(f.wrappedKey as string, d.wrapKey);
+    expect(await open(k2, await seal(k, "same K"))).toBe("same K");
+  });
+
+  it("tells members, and the admin's own reconnect uses the new token", async () => {
+    const { server, events, client } = setup();
+    await client.join({ password: PASSWORD, name: "Ann", adminKey: "ADM-X" });
+
+    await client.changePassword(NEW);
+    await until(() => events.some((e) => e.type === "password_changed"));
+    server.last.serverClose(1006, "");
+    await until(() => events.some((e) => e.type === "resumed"));
+  });
+
+  it("a member who drops after a change is sent back to enter the new password", async () => {
+    const { server, events, client } = setup();
+    await client.join({ password: PASSWORD, name: "Sam" });
+
+    const d = await deriveFromPassword(NEW, salt);
+    [server.joinToken, server.wrappedKey] = [d.joinToken, await wrapRoomKey(k, d.wrapKey)];
+    server.last.serverClose(1006, "");
+    await until(() => events.some((e) => e.type === "ended"));
+
+    expect(events).toContainEqual({ type: "ended", reason: "password_changed" });
   });
 });

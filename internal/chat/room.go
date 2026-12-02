@@ -51,7 +51,7 @@ type Config struct {
 
 // Event is pushed to a connected seat. Data is an opaque ciphertext.
 type Event struct {
-	Type    string `json:"type"` // joined, left, msg, cleared, destroyed
+	Type    string `json:"type"` // joined, left, msg, cleared, password_changed, destroyed
 	Seat    string `json:"seat,omitempty"`
 	EncName string `json:"encName,omitempty"`
 	Data    string `json:"data,omitempty"`
@@ -280,6 +280,20 @@ func (h *Hub) Clear(roomID, seatID string) error {
 		return err
 	}
 	h.broadcast(r, seatID, Event{Type: "cleared"})
+	return nil
+}
+
+// ChangePassword swaps in a new salt, wrap(K) and join token hash from the admin.
+// Connected members keep going; new joins and reconnects need the new password.
+func (h *Hub) ChangePassword(roomID, seatID, salt, wrappedKey, joinToken string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r, err := h.admin(roomID, seatID)
+	if err != nil {
+		return err
+	}
+	r.salt, r.wrappedKey, r.joinHash = salt, wrappedKey, hash(joinToken)
+	h.broadcast(r, "", Event{Type: "password_changed"})
 	return nil
 }
 

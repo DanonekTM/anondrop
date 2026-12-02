@@ -360,3 +360,36 @@ func TestClearIsAdminOnlyAndDoesNotResetIdle(t *testing.T) {
 	noEvent(t, a.Out)
 	waitGone(t, h, id, 100*time.Millisecond) // the clear didn't buy more idle time
 }
+
+func TestChangePassword(t *testing.T) {
+	h := testHub(t, Config{})
+	id := mustCreate(t, h, time.Hour)
+	a := mustJoin(t, h, admin(id))
+	s := mustJoin(t, h, member(id, "sam"))
+	waitEvent(t, a.Out) // joined
+
+	if err := h.ChangePassword(id, s.SeatID, "salt2", "wrapped2", "join2"); !errors.Is(err, ErrNotAdmin) {
+		t.Fatalf("member change: %v, want ErrNotAdmin", err)
+	}
+	if err := h.ChangePassword(id, a.SeatID, "salt2", "wrapped2", "join2"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := h.Unlock(id, joinTok); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("old token: %v, want ErrNotFound", err)
+	}
+	if w, err := h.Unlock(id, "join2"); err != nil || w != "wrapped2" {
+		t.Fatalf("new token: %q, %v", w, err)
+	}
+	if salt, _ := h.Salt(id); salt != "salt2" {
+		t.Fatalf("salt %q, want salt2", salt)
+	}
+	for _, out := range []<-chan Event{a.Out, s.Out} {
+		if e := waitEvent(t, out); e.Type != "password_changed" {
+			t.Fatalf("got %+v, want password_changed", e)
+		}
+	}
+	if err := h.Message(id, s.SeatID, "still here"); err != nil {
+		t.Fatalf("connected member should be unaffected: %v", err)
+	}
+}

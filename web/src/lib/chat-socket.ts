@@ -1,9 +1,11 @@
 import {
   deriveFromPassword,
+  generateSalt,
   nameFingerprint,
   open,
   seal,
   unwrapRoomKey,
+  wrapRoomKey,
   type RoomKey,
 } from "./chat-crypto";
 
@@ -33,13 +35,14 @@ export interface Welcome {
   members: Member[];
 }
 
-export type EndReason = "idle" | "lifetime" | "deleted" | "left" | "not_found" | "network";
+export type EndReason = "idle" | "lifetime" | "deleted" | "left" | "not_found" | "password_changed" | "network";
 
 export type ChatEvent =
   | { type: "joined"; member: Member }
   | { type: "left"; seat: string }
   | { type: "msg"; seat: string; text: string; ts: number }
   | { type: "cleared" }
+  | { type: "password_changed" }
   | { type: "error"; code: string }
   | { type: "status"; status: "reconnecting" | "online" }
   | { type: "resumed"; welcome: Welcome }
@@ -257,6 +260,9 @@ export class ChatClient {
       case "cleared":
         this.emit({ type: "cleared" });
         break;
+      case "password_changed":
+        this.emit({ type: "password_changed" });
+        break;
       case "destroyed":
         this.endReason = f.reason as EndReason;
         break;
@@ -288,7 +294,8 @@ export class ChatClient {
         return;
       } catch (e) {
         if (e instanceof ChatJoinError && e.code !== "network") {
-          this.emit({ type: "ended", reason: "not_found" });
+          // Reconnects prove the password via the cached join token; after a change it's stale.
+          this.emit({ type: "ended", reason: e.code === "wrong_password" ? "password_changed" : "not_found" });
           return;
         }
       }
@@ -299,6 +306,17 @@ export class ChatClient {
   async send(text: string) {
     if (!this.link || !this.key) throw new Error("not connected");
     this.link.send({ type: "msg", data: await seal(this.key, { text, ts: Date.now() }) });
+  }
+
+  // Admin only: same K, new password. Members stay connected.
+  async changePassword(password: string) {
+    if (!this.link || !this.key) throw new Error("not connected");
+    const salt = generateSalt();
+    const d = await deriveFromPassword(password, salt);
+    const wrappedKey = await wrapRoomKey(this.key, d.wrapKey);
+    this.link.send({ type: "password", salt, wrappedKey, joinToken: d.joinToken });
+    this.derived = { password, salt, ...d };
+    this.joinToken = d.joinToken; // so the admin's own reconnects keep working
   }
 
   // Admin only: tells everyone else to drop their messages.

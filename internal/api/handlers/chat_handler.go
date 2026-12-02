@@ -125,7 +125,7 @@ type frame struct {
 }
 
 func (f frame) tooBig() bool {
-	for _, s := range []string{f.RoomID, f.JoinToken, f.EncName, f.NameHMAC, f.SessionToken, f.AdminKey} {
+	for _, s := range []string{f.RoomID, f.Salt, f.WrappedKey, f.JoinToken, f.EncName, f.NameHMAC, f.SessionToken, f.AdminKey} {
 		if len(s) > maxFieldBytes {
 			return true
 		}
@@ -137,7 +137,8 @@ func (f frame) tooBig() bool {
 // in the URL, so it can't end up in access logs.
 //
 //	hello{roomId} → salt;  auth{joinToken} → key{wrappedKey};  join{...} → welcome | error
-//	then: msg{data} relayed to others; clear (admin); leave; server pushes joined/left/msg/cleared/destroyed
+//	then: msg{data} relayed to others; clear, password{salt,wrappedKey,joinToken} (admin); leave
+//	server pushes joined/left/msg/cleared/password_changed/destroyed
 func (h *ChatHandler) Socket(c *gin.Context) {
 	conn, err := websocket.Accept(c.Writer, c.Request, &websocket.AcceptOptions{OriginPatterns: h.origins})
 	if err != nil {
@@ -276,6 +277,16 @@ func (h *ChatHandler) readLoop(ctx context.Context, done context.CancelFunc, con
 				if write(ctx, conn, frame{Type: "error", Code: "not_admin"}) != nil {
 					return
 				}
+			}
+		case "password":
+			code := ""
+			if f.Salt == "" || f.WrappedKey == "" || f.JoinToken == "" || f.tooBig() {
+				code = "bad_request"
+			} else if errors.Is(h.hub.ChangePassword(roomID, sess.SeatID, f.Salt, f.WrappedKey, f.JoinToken), chat.ErrNotAdmin) {
+				code = "not_admin"
+			}
+			if code != "" && write(ctx, conn, frame{Type: "error", Code: code}) != nil {
+				return
 			}
 		case "leave":
 			// The hub closes sess.Out (or destroys the room); the write loop sends the close frame.
