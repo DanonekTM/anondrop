@@ -39,6 +39,7 @@ export type ChatEvent =
   | { type: "joined"; member: Member }
   | { type: "left"; seat: string }
   | { type: "msg"; seat: string; text: string; ts: number }
+  | { type: "cleared" }
   | { type: "error"; code: string }
   | { type: "status"; status: "reconnecting" | "online" }
   | { type: "resumed"; welcome: Welcome }
@@ -253,6 +254,9 @@ export class ChatClient {
           // not decryptable under our key: drop it
         }
         break;
+      case "cleared":
+        this.emit({ type: "cleared" });
+        break;
       case "destroyed":
         this.endReason = f.reason as EndReason;
         break;
@@ -295,6 +299,11 @@ export class ChatClient {
   async send(text: string) {
     if (!this.link || !this.key) throw new Error("not connected");
     this.link.send({ type: "msg", data: await seal(this.key, { text, ts: Date.now() }) });
+  }
+
+  // Admin only: tells everyone else to drop their messages.
+  clear() {
+    this.link?.send({ type: "clear" });
   }
 
   // Explicit Leave: frees the seat, or deletes the room for the admin.

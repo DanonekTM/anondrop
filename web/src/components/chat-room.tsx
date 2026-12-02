@@ -32,6 +32,7 @@ import {
 } from "@/lib/chat-socket";
 import {
   clearRoom,
+  deleteTranscript,
   loadAdminKey,
   loadSessionToken,
   loadTranscript,
@@ -88,7 +89,7 @@ export function ChatRoom({ roomId }: { roomId: string }) {
   const [entries, setEntries] = useState<Entry[]>([]);
   const [reconnecting, setReconnecting] = useState(false);
   const [text, setText] = useState("");
-  const [confirmLeave, setConfirmLeave] = useState(false);
+  const [confirming, setConfirming] = useState<"leave" | "clear">();
 
   const clientRef = useRef<ChatClient | undefined>(undefined);
   const membersRef = useRef<Member[]>([]);
@@ -126,6 +127,10 @@ export function ChatRoom({ roomId }: { roomId: string }) {
         case "msg":
           setEntries((es) => [...es, { kind: "msg", seat: e.seat, name: nameOf(e.seat), text: e.text, ts: e.ts, mine: false }]);
           break;
+        case "cleared":
+          deleteTranscript(roomId); // at once, so a reload right now can't bring the messages back
+          setEntries([system("Chat cleared by admin")]);
+          break;
         case "error":
           if (e.code === "too_long") toast.error(`Messages can be at most ${MAX_TEXT} characters.`);
           break;
@@ -141,7 +146,7 @@ export function ChatRoom({ roomId }: { roomId: string }) {
           break;
       }
     },
-    [end], // nameOf reads a ref, so this never goes stale
+    [end, roomId], // nameOf reads a ref, so this never goes stale
   );
 
   const join = useCallback(
@@ -233,10 +238,17 @@ export function ChatRoom({ roomId }: { roomId: string }) {
     }
   };
 
+  const clearChat = () => {
+    clientRef.current?.clear();
+    deleteTranscript(roomId);
+    setEntries([system("You cleared the chat")]);
+    setConfirming(undefined);
+  };
+
   const leave = () => {
     const wasAdmin = me?.isAdmin;
     clientRef.current?.leave();
-    setConfirmLeave(false);
+    setConfirming(undefined);
     end(wasAdmin ? "You deleted the room. Everything in it is gone." : "You left the room.");
   };
 
@@ -345,18 +357,28 @@ export function ChatRoom({ roomId }: { roomId: string }) {
   return (
     <Card className="shadow-lg border-2 flex flex-col h-[calc(100dvh-4rem)] md:h-[calc(100dvh-6rem)]">
       <div className="p-4 border-b space-y-3">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center text-sm text-muted-foreground">
             <span>
               {members.length}/{MAX_MEMBERS} people
             </span>
             <InfoTip content="Up to 5 people, including the admin." />
           </div>
-          <div className="flex items-center">
-            <Button type="button" variant="outline" size="sm" onClick={() => setConfirmLeave(true)}>
-              {me?.isAdmin ? "Leave group" : "Leave"}
-            </Button>
-            {me?.isAdmin && <InfoTip content="Deletes the room and everything in it for everyone." />}
+          <div className="flex items-center gap-3">
+            {me?.isAdmin && (
+              <div className="flex items-center">
+                <Button type="button" variant="outline" size="sm" onClick={() => setConfirming("clear")}>
+                  Clear chat
+                </Button>
+                <InfoTip content="Deletes all messages from everyone's screen. It can't undo screenshots or copies." />
+              </div>
+            )}
+            <div className="flex items-center">
+              <Button type="button" variant="outline" size="sm" onClick={() => setConfirming("leave")}>
+                {me?.isAdmin ? "Leave group" : "Leave"}
+              </Button>
+              {me?.isAdmin && <InfoTip content="Deletes the room and everything in it for everyone." />}
+            </div>
           </div>
         </div>
         <ul className="flex flex-wrap gap-2 text-sm" aria-label="People in this room">
@@ -434,22 +456,30 @@ export function ChatRoom({ roomId }: { roomId: string }) {
         </Button>
       </form>
 
-      <Dialog open={confirmLeave} onOpenChange={setConfirmLeave}>
+      <Dialog open={confirming !== undefined} onOpenChange={(o) => !o && setConfirming(undefined)}>
         <DialogContent className="w-[calc(100%-2rem)] sm:max-w-md mx-auto">
           <DialogHeader className="!text-left">
-            <DialogTitle>{me?.isAdmin ? "Delete the room for everyone?" : "Leave the room?"}</DialogTitle>
+            <DialogTitle>
+              {confirming === "clear"
+                ? "Clear the chat for everyone?"
+                : me?.isAdmin
+                  ? "Delete the room for everyone?"
+                  : "Leave the room?"}
+            </DialogTitle>
             <DialogDescription className="text-left">
-              {me?.isAdmin
-                ? "You're the admin, so leaving deletes the room and everything in it for everyone. This can't be undone."
-                : "Your seat is freed and the others see that you left. You'd need the password to come back."}
+              {confirming === "clear"
+                ? "Every message disappears from everyone's screen, including their saved copy. It can't undo screenshots or copies, and the room stays open."
+                : me?.isAdmin
+                  ? "You're the admin, so leaving deletes the room and everything in it for everyone. This can't be undone."
+                  : "Your seat is freed and the others see that you left. You'd need the password to come back."}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter className="gap-2">
-            <Button variant="outline" onClick={() => setConfirmLeave(false)}>
+            <Button variant="outline" onClick={() => setConfirming(undefined)}>
               Cancel
             </Button>
-            <Button variant="destructive" onClick={leave}>
-              {me?.isAdmin ? "Delete room" : "Leave"}
+            <Button variant="destructive" onClick={confirming === "clear" ? clearChat : leave}>
+              {confirming === "clear" ? "Clear chat" : me?.isAdmin ? "Delete room" : "Leave"}
             </Button>
           </DialogFooter>
         </DialogContent>

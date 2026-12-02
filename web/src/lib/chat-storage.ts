@@ -73,6 +73,10 @@ export async function loadTranscript(roomId: string, k: RoomKey): Promise<Transc
   }
 }
 
+export function deleteTranscript(roomId: string) {
+  sessionStorage.removeItem(transcriptKey(roomId));
+}
+
 export function clearRoom(roomId: string) {
   const prefix = roomPrefix(roomId);
   const keys = Array.from({ length: sessionStorage.length }, (_, i) => sessionStorage.key(i));

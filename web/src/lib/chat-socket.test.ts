@@ -242,6 +242,16 @@ describe("ChatClient live", () => {
     expect(events.map((e) => e.type)).toEqual(["joined", "left"]);
   });
 
+  it("passes cleared events and sends clear requests", async () => {
+    const { server, events, client } = setup();
+    await client.join({ password: PASSWORD, name: "Ann", adminKey: "ADM-X" });
+
+    client.clear();
+    server.last.push({ type: "cleared" });
+    await until(() => events.some((e) => e.type === "cleared"));
+    expect(server.received.some((f) => f.type === "clear")).toBe(true);
+  });
+
   it("ends with the server's reason when the room is destroyed", async () => {
     const { server, events, client } = setup();
     await client.join({ password: PASSWORD, name: "Sam" });

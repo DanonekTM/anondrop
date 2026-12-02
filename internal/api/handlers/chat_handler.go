@@ -137,7 +137,7 @@ func (f frame) tooBig() bool {
 // in the URL, so it can't end up in access logs.
 //
 //	hello{roomId} → salt;  auth{joinToken} → key{wrappedKey};  join{...} → welcome | error
-//	then: msg{data} relayed to others; leave; server pushes joined/left/msg/destroyed
+//	then: msg{data} relayed to others; clear (admin); leave; server pushes joined/left/msg/cleared/destroyed
 func (h *ChatHandler) Socket(c *gin.Context) {
 	conn, err := websocket.Accept(c.Writer, c.Request, &websocket.AcceptOptions{OriginPatterns: h.origins})
 	if err != nil {
@@ -270,6 +270,12 @@ func (h *ChatHandler) readLoop(ctx context.Context, done context.CancelFunc, con
 			// The seat comes from the session, never from the frame, so senders can't be forged.
 			if h.hub.Message(roomID, sess.SeatID, f.Data) != nil {
 				return
+			}
+		case "clear":
+			if errors.Is(h.hub.Clear(roomID, sess.SeatID), chat.ErrNotAdmin) {
+				if write(ctx, conn, frame{Type: "error", Code: "not_admin"}) != nil {
+					return
+				}
 			}
 		case "leave":
 			// The hub closes sess.Out (or destroys the room); the write loop sends the close frame.

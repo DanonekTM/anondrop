@@ -133,6 +133,7 @@ func (c *client) expectClose(code websocket.StatusCode) string {
 	}
 }
 
+// silent asserts nothing arrives. A timed-out read closes the socket, so call it last.
 func (c *client) silent() {
 	c.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
@@ -415,4 +416,21 @@ func TestChatJoinWithoutNameAsksForOne(t *testing.T) {
 	named["type"] = "join"
 	c.send(named)
 	c.expect("welcome")
+}
+
+func TestChatClearOnlyFromAdmin(t *testing.T) {
+	srv := chatServer(t, chat.Config{})
+	room := createRoom(t, srv, "1h")
+	admin, _ := enter(t, srv, room, asAdmin("ann"))
+	sam, _ := enter(t, srv, room, asMember("sam"))
+	admin.expect("joined")
+
+	sam.send(map[string]any{"type": "clear"})
+	if e := sam.expect("error"); e["code"] != "not_admin" {
+		t.Fatalf("got %v", e)
+	}
+
+	admin.send(map[string]any{"type": "clear"})
+	sam.expect("cleared")
+	admin.silent() // last: a timed-out read closes the socket. Neither clear reached the admin.
 }

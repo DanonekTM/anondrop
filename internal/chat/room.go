@@ -32,6 +32,7 @@ var (
 	ErrTooManyRooms = errors.New("too many rooms")
 	ErrRateLimited  = errors.New("too many attempts")
 	ErrNameRequired = errors.New("name required") // a new seat needs a name; a held seat doesn't
+	ErrNotAdmin     = errors.New("admin only")
 )
 
 type Reason string
@@ -50,7 +51,7 @@ type Config struct {
 
 // Event is pushed to a connected seat. Data is an opaque ciphertext.
 type Event struct {
-	Type    string `json:"type"` // joined, left, msg, destroyed
+	Type    string `json:"type"` // joined, left, msg, cleared, destroyed
 	Seat    string `json:"seat,omitempty"`
 	EncName string `json:"encName,omitempty"`
 	Data    string `json:"data,omitempty"`
@@ -254,6 +255,31 @@ func (h *Hub) Message(roomID, seatID, data string) error {
 	r.idleAt = time.Now().Add(h.cfg.IdleTimeout)
 	r.idle.Reset(h.cfg.IdleTimeout)
 	h.broadcast(r, seatID, Event{Type: "msg", Seat: seatID, Data: data})
+	return nil
+}
+
+// admin returns the room and seat if the seat is the room's admin.
+func (h *Hub) admin(roomID, seatID string) (*room, error) {
+	r := h.rooms[roomID]
+	if r == nil || r.seats[seatID] == nil {
+		return nil, ErrNotFound
+	}
+	if !r.seats[seatID].isAdmin {
+		return nil, ErrNotAdmin
+	}
+	return r, nil
+}
+
+// Clear tells every other member to drop their messages. The server holds none,
+// and a clear is not activity, so the idle timer keeps running.
+func (h *Hub) Clear(roomID, seatID string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r, err := h.admin(roomID, seatID)
+	if err != nil {
+		return err
+	}
+	h.broadcast(r, seatID, Event{Type: "cleared"})
 	return nil
 }
 

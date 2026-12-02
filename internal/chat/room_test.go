@@ -337,3 +337,26 @@ func TestFreshJoinNeedsAName(t *testing.T) {
 		t.Fatalf("got %v, want ErrNameRequired", err)
 	}
 }
+
+func TestClearIsAdminOnlyAndDoesNotResetIdle(t *testing.T) {
+	h := testHub(t, Config{IdleTimeout: 120 * time.Millisecond})
+	id := mustCreate(t, h, time.Hour)
+	a := mustJoin(t, h, admin(id))
+	s := mustJoin(t, h, member(id, "sam"))
+	waitEvent(t, a.Out) // joined
+
+	if err := h.Clear(id, s.SeatID); !errors.Is(err, ErrNotAdmin) {
+		t.Fatalf("member clear: %v, want ErrNotAdmin", err)
+	}
+	noEvent(t, a.Out)
+
+	time.Sleep(60 * time.Millisecond)
+	if err := h.Clear(id, a.SeatID); err != nil {
+		t.Fatal(err)
+	}
+	if e := waitEvent(t, s.Out); e.Type != "cleared" {
+		t.Fatalf("got %+v, want cleared", e)
+	}
+	noEvent(t, a.Out)
+	waitGone(t, h, id, 100*time.Millisecond) // the clear didn't buy more idle time
+}

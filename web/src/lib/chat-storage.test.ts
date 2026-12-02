@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "@jest/globals";
 import {
   clearRoom,
+  deleteTranscript,
   loadAdminKey,
   loadSessionToken,
   loadTranscript,
@@ -76,6 +77,17 @@ describe("chat-storage: saved chat for reloads", () => {
     const got = await loadTranscript("ROOM1", k);
     expect(got?.entries).toHaveLength(MAX_SAVED_ENTRIES);
     expect(got?.entries[0]).toEqual({ kind: "system", text: "n20", ts: 20 });
+  });
+
+  it("deleteTranscript drops only the saved chat", async () => {
+    const k = await generateRoomKey();
+    saveSessionToken("ROOM1", "tok");
+    await saveTranscript("ROOM1", k, { name: "Ann", entries: [{ kind: "system", text: "x", ts: 1 }] });
+
+    deleteTranscript("ROOM1");
+
+    expect(await loadTranscript("ROOM1", k)).toBeUndefined();
+    expect(loadSessionToken("ROOM1")).toBe("tok");
   });
 
   it("clearRoom removes everything for that room and nothing else", async () => {
