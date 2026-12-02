@@ -23,6 +23,12 @@ rate_limit:
     view_secret_by_name:
       requests_per_hour: 1000
       requests_per_minute: 100
+    create_chat:
+      requests_per_hour: 30
+      requests_per_minute: 5
+    chat_socket: # every join attempt and reconnect opens a socket
+      requests_per_hour: 600
+      requests_per_minute: 30
   default:
     requests_per_hour: 1000
     requests_per_minute: 100

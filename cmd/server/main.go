@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -36,6 +37,8 @@ func getRateLimits(c *gin.Context, cfg *config.Config) (int, int) {
 		"/api/secrets":            "create_secret",
 		"/api/secrets/:id":        "view_secret",
 		"/api/secrets/name/:name": "view_secret_by_name",
+		"/api/chat":               "create_chat",
+		"/api/chat/ws":            "chat_socket",
 	}
 
 	if configKey, exists := routeMap[route]; exists {
@@ -245,10 +248,11 @@ func main() {
 				return
 			}
 			if !allowed {
-				logger.RateLimit("Rate limit exceeded", map[string]interface{}{
-					"route": route,
-					"ip":    ip,
-				})
+				entry := map[string]interface{}{"route": route}
+				if !strings.HasPrefix(route, "/api/chat") { // chat leaves no IP trail
+					entry["ip"] = ip
+				}
+				logger.RateLimit("Rate limit exceeded", entry)
 				c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
 					"error": "Rate limit exceeded. Please try again later.",
 				})

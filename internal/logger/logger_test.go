@@ -4,9 +4,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/gin-gonic/gin"
 )
 
 // testWriter is a simple io.Writer for testing
@@ -191,5 +196,30 @@ func TestLoggerDisabled(t *testing.T) {
 	// Buffer should be empty when logging is disabled
 	if tw.String() != "" {
 		t.Error("Expected no output when logging is disabled")
+	}
+}
+
+func TestGinLoggerSkipsChat(t *testing.T) {
+	l, tw, cleanup := setupTestLogger(t)
+	defer cleanup()
+	prev := defaultLogger
+	defaultLogger = l
+	defer func() { defaultLogger = prev }()
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(GinLogger())
+	r.Any("/*path", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+	for _, p := range []string{"/api/chat", "/api/chat/ws", "/api/secrets"} {
+		r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, p, nil))
+	}
+
+	logged := tw.String()
+	if !strings.Contains(logged, "/api/secrets") {
+		t.Fatalf("expected the secrets request to be logged, got %q", logged)
+	}
+	if strings.Contains(logged, "/api/chat") {
+		t.Fatalf("chat requests must not be logged, got %q", logged)
 	}
 }

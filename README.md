@@ -237,6 +237,12 @@ sudo cp nginx.conf /etc/nginx/conf.d/anondrop.conf
 sudo nginx -t && sudo systemctl reload nginx
 ```
 
+### Chat connections
+
+Each person in a chat room keeps a WebSocket open, and nginx holds two connections for it (browser and backend). nginx's default `worker_connections 768` therefore runs out at roughly 380 chat users per worker, shared with normal page loads. For more, raise it in `/etc/nginx/nginx.conf` (for example `worker_connections 4096;`) and give the backend a higher open-file limit (`LimitNOFILE=8192` in its systemd unit). Memory is not the limit: a connected chat user costs the backend roughly 10–20 KB.
+
+Chat rooms live only in the backend's memory, so restarting it deletes every room, and the backend can't be scaled to more than one instance.
+
 ## Upgrading from an earlier version
 
 This release fixes several bugs and security issues. If you already run AnonDrop:
@@ -246,7 +252,8 @@ This release fixes several bugs and security issues. If you already run AnonDrop
 3. **Don't change `SERVER_ENCRYPTION_KEY` straight away.** Stored secrets are encrypted with it and could no longer be read. If you want a new key because of the old logs, change it once the existing secrets have expired. That takes at most 7 days: unopened burn-after-reading secrets are now deleted after 7 days too.
 4. **Copy the new `web/nginx.conf`** and run `nginx -t`. The old one sent none of its security headers.
 5. **Check your versions:** Go 1.26+ and Node.js 20.9+ to build.
-6. **Custom names:** new secrets need names of 10–32 characters. Secrets that already have shorter names can still be opened. Names are now indexed in `data/secrets/names/`; the server builds that index for existing secrets on first start.
+6. **Chat:** copy the new `web/nginx.conf` (or rebuild the `web` image) so `/api/chat/ws` gets the WebSocket upgrade headers. Without them the chat page can't connect.
+7. **Custom names:** new secrets need names of 10–32 characters. Secrets that already have shorter names can still be opened. Names are now indexed in `data/secrets/names/`; the server builds that index for existing secrets on first start.
 
 ## API Endpoints
 
