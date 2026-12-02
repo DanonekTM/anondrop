@@ -33,6 +33,7 @@ import {
 } from "@/lib/chat-socket";
 import {
   clearRoom,
+  createTranscriptSaver,
   deleteTranscript,
   evacuateStorage,
   loadAdminKey,
@@ -40,7 +41,6 @@ import {
   loadTranscript,
   saveAdminKey,
   saveSessionToken,
-  saveTranscript,
   takeHandoff,
   type Entry,
   type Handoff,
@@ -168,6 +168,7 @@ export function ChatRoom({ roomId }: { roomId: string }) {
   clockRef.current = clock;
 
   const clientRef = useRef<ChatClient | undefined>(undefined);
+  const [saver] = useState(() => createTranscriptSaver(roomId));
   const membersRef = useRef<Member[]>([]);
   const handoffRef = useRef<Handoff | undefined>(undefined);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -183,13 +184,14 @@ export function ChatRoom({ roomId }: { roomId: string }) {
     (text: string) => {
       clientRef.current?.close();
       clientRef.current = undefined;
+      saver.stop(); // the room is over: no pending save may write it back
       clearRoom(roomId);
       setEntries([]); // drop decrypted messages from memory
       setMembers([]);
       setMe(undefined);
       setPhase({ kind: "ended", text });
     },
-    [roomId],
+    [roomId, saver],
   );
 
   const onEvent = useCallback(
@@ -236,6 +238,7 @@ export function ChatRoom({ roomId }: { roomId: string }) {
             // Not the end: the seat is held, and the new password brings back seat and saved chat.
             clientRef.current?.close();
             clientRef.current = undefined;
+            saver.cancel();
             setEntries([]);
             setMembers([]);
             setMe(undefined);
@@ -250,7 +253,7 @@ export function ChatRoom({ roomId }: { roomId: string }) {
           break;
       }
     },
-    [end, roomId], // nameOf reads a ref, so this never goes stale
+    [end, roomId, saver], // nameOf reads a ref, so this never goes stale
   );
 
   const join = useCallback(
@@ -310,9 +313,8 @@ export function ChatRoom({ roomId }: { roomId: string }) {
   useEffect(() => {
     const k = clientRef.current?.key;
     if (phase.kind !== "chat" || !k || !me) return;
-    const t = setTimeout(() => void saveTranscript(roomId, k, { name: me.name, entries }), 300);
-    return () => clearTimeout(t);
-  }, [entries, me, phase.kind, roomId]);
+    saver.schedule(k, { name: me.name, entries });
+  }, [entries, me, phase.kind, saver]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ block: "end" });
@@ -371,6 +373,7 @@ export function ChatRoom({ roomId }: { roomId: string }) {
 
   // The only way out: one click, no confirm. Leave (admin: deletes the room), wipe, go.
   const evacuate = () => {
+    saver.stop(); // before the wipe, so a save already in progress can't write the chat back
     clientRef.current?.leave();
     clientRef.current = undefined;
     evacuateStorage();

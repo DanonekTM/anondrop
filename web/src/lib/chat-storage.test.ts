@@ -1,6 +1,7 @@
-import { beforeEach, describe, expect, it } from "@jest/globals";
+import { afterEach, beforeEach, describe, expect, it, jest } from "@jest/globals";
 import {
   clearRoom,
+  createTranscriptSaver,
   deleteTranscript,
   evacuateStorage,
   loadAdminKey,
@@ -138,5 +139,74 @@ describe("evacuateStorage", () => {
     expect(local.length).toBe(0);
     expect(cookies.size).toBe(0);
     expect(takeHandoff("ROOM1")).toBeUndefined();
+  });
+});
+
+describe("createTranscriptSaver", () => {
+  // Only setTimeout is faked; WebCrypto and setImmediate stay real.
+  beforeEach(() => {
+    jest.useFakeTimers({ doNotFake: ["setImmediate", "nextTick", "queueMicrotask"] });
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+  const settle = async () => {
+    for (let i = 0; i < 50; i++) await new Promise((r) => setImmediate(r));
+  };
+
+  it("saves only the latest transcript after the delay", async () => {
+    const k = await generateRoomKey();
+    const saver = createTranscriptSaver("ROOM1");
+    saver.schedule(k, { name: "Ann", entries: [{ kind: "system", text: "first", ts: 1 }] });
+    saver.schedule(k, { name: "Ann", entries: [{ kind: "system", text: "second", ts: 2 }] });
+    expect(await loadTranscript("ROOM1", k)).toBeUndefined();
+
+    jest.advanceTimersByTime(300);
+    await settle();
+    expect((await loadTranscript("ROOM1", k))?.entries).toEqual([{ kind: "system", text: "second", ts: 2 }]);
+  });
+
+  it("stop() cancels a scheduled save, so Evacuate's wipe stays wiped", async () => {
+    const k = await generateRoomKey();
+    const saver = createTranscriptSaver("ROOM1");
+    saver.schedule(k, { name: "Ann", entries: [] });
+
+    saver.stop();
+    sessionStorage.clear();
+    jest.advanceTimersByTime(1000);
+    await settle();
+
+    expect(sessionStorage.length).toBe(0);
+  });
+
+  it("stop() also wins against a save that is already encrypting", async () => {
+    const k = await generateRoomKey();
+    const saver = createTranscriptSaver("ROOM1");
+    saver.schedule(k, { name: "Ann", entries: [] });
+
+    jest.advanceTimersByTime(300); // timer fired, sealing in flight
+    saver.stop();
+    sessionStorage.clear();
+    await settle();
+
+    expect(sessionStorage.length).toBe(0);
+  });
+
+  it("stop() is final, cancel() is not", async () => {
+    const k = await generateRoomKey();
+    const saver = createTranscriptSaver("ROOM1");
+    saver.schedule(k, { name: "Ann", entries: [] });
+    saver.cancel();
+    saver.schedule(k, { name: "Ann", entries: [] });
+    jest.advanceTimersByTime(300);
+    await settle();
+    expect(await loadTranscript("ROOM1", k)).toBeDefined();
+
+    sessionStorage.clear();
+    saver.stop();
+    saver.schedule(k, { name: "Ann", entries: [] });
+    jest.advanceTimersByTime(300);
+    await settle();
+    expect(sessionStorage.length).toBe(0);
   });
 });

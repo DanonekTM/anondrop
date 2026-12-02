@@ -58,9 +58,37 @@ export interface Transcript {
 
 export const MAX_SAVED_ENTRIES = 500;
 
-export async function saveTranscript(roomId: string, k: RoomKey, t: Transcript) {
+// abort is checked after encrypting, right before writing.
+export async function saveTranscript(roomId: string, k: RoomKey, t: Transcript, abort?: () => boolean) {
   const sealed = await seal(k, { name: t.name, entries: t.entries.slice(-MAX_SAVED_ENTRIES) });
+  if (abort?.()) return;
   sessionStorage.setItem(transcriptKey(roomId), sealed);
+}
+
+// Debounced saving of the tab's chat. cancel() drops a pending save; stop() also
+// refuses every later one, so a save already scheduled (or encrypting) when
+// Evacuate wipes storage can't write the chat back.
+export function createTranscriptSaver(roomId: string, delayMs = 300) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let generation = 0; // bumped by cancel/stop, so in-flight saves see they're stale
+  let stopped = false;
+  const cancel = () => {
+    generation++;
+    clearTimeout(timer);
+  };
+  return {
+    schedule(k: RoomKey, t: Transcript) {
+      if (stopped) return;
+      cancel();
+      const mine = generation;
+      timer = setTimeout(() => void saveTranscript(roomId, k, t, () => stopped || mine !== generation), delayMs);
+    },
+    cancel,
+    stop() {
+      stopped = true;
+      cancel();
+    },
+  };
 }
 
 export async function loadTranscript(roomId: string, k: RoomKey): Promise<Transcript | undefined> {
