@@ -22,6 +22,7 @@ class FakeServer {
   sockets: FakeSocket[] = [];
   members: { seat: string; encName: string; nameHMAC: string; isAdmin: boolean; token: string }[] = [];
   received: Frame[] = [];
+  lockouts = 0; // answer this many auth frames with 4429, like a room under a guessing attack
   constructor(public salt: string, public wrappedKey: string, public joinToken: string) {}
 
   make = (url: string): Socket => {
@@ -42,6 +43,10 @@ class FakeServer {
       return s.push({ type: "salt", salt: this.salt });
     }
     if (f.type === "auth") {
+      if (this.lockouts > 0) {
+        this.lockouts--;
+        return s.serverClose(4429, "too many attempts");
+      }
       if (f.joinToken !== this.joinToken) return s.serverClose(4404, "not found");
       return s.push({ type: "key", wrappedKey: this.wrappedKey });
     }
@@ -295,6 +300,18 @@ describe("ChatClient live", () => {
 
     await expect(joining).rejects.toEqual(new ChatJoinError("network"));
     expect(server.members).toHaveLength(0);
+  });
+
+  it("keeps retrying a reconnect while the room refuses joins for too many attempts", async () => {
+    const { server, events, client } = setup();
+    await client.join({ password: PASSWORD, name: "Sam" });
+
+    server.lockouts = 2;
+    server.last.serverClose(1006, "");
+    await until(() => events.some((e) => e.type === "resumed" || e.type === "ended"));
+
+    expect(events.some((e) => e.type === "ended")).toBe(false);
+    expect(events).toContainEqual({ type: "status", status: "online" });
   });
 
   it("does not reconnect after close()", async () => {

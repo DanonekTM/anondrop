@@ -375,10 +375,10 @@ func TestChangePassword(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := h.Unlock(id, joinTok); !errors.Is(err, ErrNotFound) {
+	if _, err := h.Unlock(id, joinTok, ""); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("old token: %v, want ErrNotFound", err)
 	}
-	if w, err := h.Unlock(id, "join2"); err != nil || w != "wrapped2" {
+	if w, err := h.Unlock(id, "join2", ""); err != nil || w != "wrapped2" {
 		t.Fatalf("new token: %q, %v", w, err)
 	}
 	if salt, _ := h.Salt(id); salt != "salt2" {
@@ -429,7 +429,7 @@ func TestKickRevokesSeatAndRekeysOthers(t *testing.T) {
 	}
 
 	// Old password and the kicked session token are both dead.
-	if _, err := h.Unlock(id, joinTok); !errors.Is(err, ErrNotFound) {
+	if _, err := h.Unlock(id, joinTok, ""); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("old token: %v", err)
 	}
 	if _, err := h.Join(JoinRequest{RoomID: id, JoinToken: "join2", SessionToken: s.SessionToken}); !errors.Is(err, ErrNameRequired) {
@@ -483,20 +483,35 @@ func TestSessionReportsTimeLeft(t *testing.T) {
 	}
 }
 
-func TestJoinTokenGuessesAreLimitedPerRoom(t *testing.T) {
+func TestJoinTokenGuessesAreLimitedPerIP(t *testing.T) {
 	h := testHub(t, Config{})
 	id := mustCreate(t, h, time.Hour)
-	for i := 0; i < joinTries; i++ {
-		if _, err := h.Unlock(id, fmt.Sprint("guess", i)); !errors.Is(err, ErrNotFound) {
+	for i := 0; i < joinTriesPerIP; i++ {
+		if _, err := h.Unlock(id, fmt.Sprint("guess", i), "6.6.6.6"); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("guess %d: %v", i, err)
 		}
 	}
-	if _, err := h.Unlock(id, joinTok); !errors.Is(err, ErrRateLimited) {
-		t.Fatalf("after %d wrong guesses even the right token: %v, want ErrRateLimited", joinTries, err)
+	if _, err := h.Unlock(id, joinTok, "6.6.6.6"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("guessing IP with the right token: %v, want ErrRateLimited", err)
+	}
+	// One guesser (say, a kicked member) must not lock everyone else out.
+	if _, err := h.Unlock(id, joinTok, "1.1.1.1"); err != nil {
+		t.Fatalf("another IP: %v", err)
 	}
 	other := mustCreate(t, h, time.Hour)
-	if _, err := h.Unlock(other, joinTok); err != nil {
+	if _, err := h.Unlock(other, joinTok, "6.6.6.6"); err != nil {
 		t.Fatalf("another room must not be affected: %v", err)
+	}
+}
+
+func TestJoinTokenGuessesFromManyIPsLockTheRoom(t *testing.T) {
+	h := testHub(t, Config{})
+	id := mustCreate(t, h, time.Hour)
+	for i := 0; i < joinTriesPerRoom; i++ {
+		_, _ = h.Unlock(id, "guess", fmt.Sprint("10.0.0.", i))
+	}
+	if _, err := h.Unlock(id, joinTok, "1.1.1.1"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("after %d guesses from many IPs: %v, want ErrRateLimited", joinTriesPerRoom, err)
 	}
 }
 

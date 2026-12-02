@@ -333,7 +333,8 @@ export class ChatClient {
         this.emit({ type: "status", status: "online" });
         return;
       } catch (e) {
-        if (e instanceof ChatJoinError && e.code !== "network") {
+        // "Too many attempts" may be someone else guessing the password: keep retrying.
+        if (e instanceof ChatJoinError && e.code !== "network" && e.code !== "rate_limited") {
           // Reconnects prove the password via the cached join token; after a change it's stale.
           this.emit({ type: "ended", reason: e.code === "wrong_password" ? "password_changed" : "not_found" });
           return;

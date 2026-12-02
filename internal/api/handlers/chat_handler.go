@@ -157,7 +157,7 @@ func (h *ChatHandler) Socket(c *gin.Context) {
 	defer conn.CloseNow()
 	conn.SetReadLimit(maxFrameBytes)
 
-	sess, roomID, code := h.handshake(c.Request.Context(), conn)
+	sess, roomID, code := h.handshake(c.Request.Context(), conn, c.ClientIP())
 	if sess == nil {
 		conn.Close(code, closeReason(code))
 		return
@@ -197,7 +197,7 @@ func (h *ChatHandler) Socket(c *gin.Context) {
 	}
 }
 
-func (h *ChatHandler) handshake(parent context.Context, conn *websocket.Conn) (*chat.Session, string, websocket.StatusCode) {
+func (h *ChatHandler) handshake(parent context.Context, conn *websocket.Conn, ip string) (*chat.Session, string, websocket.StatusCode) {
 	ctx, cancel := context.WithTimeout(parent, handshakeTimeout)
 	defer cancel()
 
@@ -218,7 +218,7 @@ func (h *ChatHandler) handshake(parent context.Context, conn *websocket.Conn) (*
 		return nil, "", StatusBadRequest
 	}
 	joinToken := f.JoinToken
-	wrapped, err := h.hub.Unlock(roomID, joinToken)
+	wrapped, err := h.hub.Unlock(roomID, joinToken, ip)
 	if errors.Is(err, chat.ErrRateLimited) {
 		return nil, "", StatusRateLimited
 	}

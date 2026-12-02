@@ -20,12 +20,15 @@ const MaxMembers = 5
 
 const outBuffer = 64
 
-// Wrong guesses allowed per room per minute. Counted per room, so neither new
-// sockets nor many IPs can reset them.
+// Wrong guesses allowed per minute. Join tokens are counted per IP, so one
+// guesser (a kicked member, say) only locks themselves out, and per room, so
+// guesses spread over many IPs still stop. Admin keys are counted per room.
 const (
-	adminTries = 5
-	joinTries  = 10
-	tryWindow  = time.Minute
+	adminTries       = 5
+	joinTriesPerIP   = 10
+	joinTriesPerRoom = 100
+	tryWindow        = time.Minute
+	maxTrackedIPs    = 256 // per room; expired entries are pruned past this
 )
 
 // RoomsPerOwner caps the rooms one IP can have open at once.
@@ -128,7 +131,8 @@ type room struct {
 	endAt      time.Time // lifetime deadline, never moves
 	owner      string    // keyed hash of the creator's IP, for RoomsPerOwner; never the IP itself
 	adminTries tries
-	joinTries  tries
+	joinTries  tries             // all IPs together
+	ipTries    map[string]*tries // keyed by owner hash of the IP
 	idle       *time.Timer
 	lifetime   *time.Timer
 }
@@ -207,18 +211,20 @@ func (h *Hub) Salt(roomID string) (string, error) {
 }
 
 // Unlock returns wrap(K) only to someone who proves the password via the join token.
-func (h *Hub) Unlock(roomID, joinToken string) (string, error) {
+func (h *Hub) Unlock(roomID, joinToken, ip string) (string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	r := h.rooms[roomID]
 	if r == nil {
 		return "", ErrNotFound
 	}
-	if r.joinTries.blocked(joinTries) {
+	perIP := r.ipTry(h.ownerHash(ip))
+	if r.joinTries.blocked(joinTriesPerRoom) || perIP.blocked(joinTriesPerIP) {
 		return "", ErrRateLimited
 	}
 	if !hashEq(r.joinHash, hash(joinToken)) {
 		r.joinTries.fails++
+		perIP.fails++
 		return "", ErrNotFound
 	}
 	return r.wrappedKey, nil
@@ -273,6 +279,26 @@ func (h *Hub) Join(req JoinRequest) (*Session, error) {
 	r.seats[s.id] = s
 	h.broadcast(r, s.id, Event{Type: "joined", Seat: s.id, EncName: s.encName})
 	return h.connect(r, s, rand.Text()), nil
+}
+
+func (r *room) ipTry(key string) *tries {
+	if r.ipTries == nil {
+		r.ipTries = make(map[string]*tries)
+	}
+	if len(r.ipTries) > maxTrackedIPs {
+		now := time.Now()
+		for k, t := range r.ipTries {
+			if now.After(t.reset) {
+				delete(r.ipTries, k)
+			}
+		}
+	}
+	t := r.ipTries[key]
+	if t == nil {
+		t = &tries{}
+		r.ipTries[key] = t
+	}
+	return t
 }
 
 func nameTaken(r *room, self *seat, nameHMAC string) bool {
