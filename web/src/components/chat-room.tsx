@@ -17,7 +17,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { InfoTip } from "@/components/info-tip";
+import { ButtonWithInfo, InfoTip } from "@/components/info-tip";
 import { CHAT_NAME_MAX, CHAT_PASSWORD_MIN, PASSWORD_TIP } from "@/components/create-chat";
 import { chatSocketUrl } from "@/lib/api";
 import { cn, formatTimeLeft } from "@/lib/utils";
@@ -386,14 +386,14 @@ export function ChatRoom({ roomId }: { roomId: string }) {
   };
 
   const evacuateBar = (
-    <div className="flex items-center justify-end mb-3">
-      <Button type="button" variant="destructive" size="sm" onClick={evacuate}>
+    <div className="flex justify-end mb-3">
+      <ButtonWithInfo
+        variant="destructive"
+        onClick={evacuate}
+        info={`Leaves instantly and wipes everything this chat stored in this browser, then sends you to Google. It can't erase your browser history, clipboard, screenshots or what others saw.${me?.isAdmin ? " As admin, this deletes the room for everyone." : ""}`}
+      >
         Evacuate
-      </Button>
-      <InfoTip
-        label="What Evacuate does"
-        content={`Leaves instantly and wipes everything this chat stored in this browser, then sends you to Google. It can't erase your browser history, clipboard, screenshots or what others saw.${me?.isAdmin ? " As admin, this deletes the room for everyone." : ""}`}
-      />
+      </ButtonWithInfo>
     </div>
   );
 
@@ -508,7 +508,7 @@ export function ChatRoom({ roomId }: { roomId: string }) {
   return (
     <>
       {evacuateBar}
-      <Card className="shadow-lg border-2 flex flex-col h-[calc(100dvh-7rem)] md:h-[calc(100dvh-9rem)]">
+      <Card className="shadow-lg border-2 flex flex-col h-[calc(100dvh-13rem)] md:h-[calc(100dvh-14rem)] min-h-[24rem]">
       <div className="p-4 border-b space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center text-sm text-muted-foreground">
@@ -517,29 +517,33 @@ export function ChatRoom({ roomId }: { roomId: string }) {
             </span>
             <InfoTip content="Up to 5 people, including the admin." />
           </div>
-          <div className="flex items-center gap-3">
-            {me?.isAdmin && (
-              <div className="flex items-center">
-                <Button type="button" variant="outline" size="sm" onClick={() => setPwDialog(true)}>
+          <div className="flex flex-wrap items-center gap-2">
+            {me?.isAdmin ? (
+              <>
+                <ButtonWithInfo
+                  onClick={() => setPwDialog(true)}
+                  info="New people will need the new password. People already here stay connected."
+                >
                   Change password
-                </Button>
-                <InfoTip content="New people will need the new password. People already here stay connected." />
-              </div>
-            )}
-            {me?.isAdmin && (
-              <div className="flex items-center">
-                <Button type="button" variant="outline" size="sm" onClick={() => setConfirming("clear")}>
+                </ButtonWithInfo>
+                <ButtonWithInfo
+                  onClick={() => setConfirming("clear")}
+                  info="Deletes all messages from everyone's screen. It can't undo screenshots or copies."
+                >
                   Clear chat
-                </Button>
-                <InfoTip content="Deletes all messages from everyone's screen. It can't undo screenshots or copies." />
-              </div>
-            )}
-            <div className="flex items-center">
+                </ButtonWithInfo>
+                <ButtonWithInfo
+                  onClick={() => setConfirming("leave")}
+                  info="Deletes the room and everything in it for everyone."
+                >
+                  Leave group
+                </ButtonWithInfo>
+              </>
+            ) : (
               <Button type="button" variant="outline" size="sm" onClick={() => setConfirming("leave")}>
-                {me?.isAdmin ? "Leave group" : "Leave"}
+                Leave
               </Button>
-              {me?.isAdmin && <InfoTip content="Deletes the room and everything in it for everyone." />}
-            </div>
+            )}
           </div>
         </div>
         <ul className="flex flex-wrap gap-2 text-sm" aria-label="People in this room">
