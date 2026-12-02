@@ -80,6 +80,9 @@ type Session struct {
 	IsAdmin      bool
 	WrappedKey   string
 	Members      []Member
+	IdleTimeout  time.Duration // a message resets the idle clock to this
+	IdleLeft     time.Duration
+	LifetimeLeft time.Duration
 	Out          <-chan Event // closed when this connection is replaced, removed or the room dies
 }
 
@@ -102,6 +105,7 @@ type room struct {
 	adminHash  [32]byte
 	seats      map[string]*seat
 	idleAt     time.Time
+	endAt      time.Time // lifetime deadline, never moves
 	adminFails int
 	adminReset time.Time
 	idle       *time.Timer
@@ -137,6 +141,7 @@ func (h *Hub) Create(salt, wrappedKey, joinToken, adminKey string, lifetime time
 		adminHash:  hash(adminKey),
 		seats:      make(map[string]*seat),
 		idleAt:     time.Now().Add(h.cfg.IdleTimeout),
+		endAt:      time.Now().Add(lifetime),
 	}
 	r.idle = time.AfterFunc(h.cfg.IdleTimeout, func() { h.expire(r, ReasonIdle) })
 	r.lifetime = time.AfterFunc(lifetime, func() { h.expire(r, ReasonLifetime) })
@@ -259,7 +264,10 @@ func (h *Hub) connect(r *room, s *seat, token string) *Session {
 	for _, m := range r.seats {
 		members = append(members, Member{Seat: m.id, EncName: m.encName, IsAdmin: m.isAdmin})
 	}
-	return &Session{SeatID: s.id, SessionToken: token, IsAdmin: s.isAdmin, WrappedKey: r.wrappedKey, Members: members, Out: s.out}
+	return &Session{
+		SeatID: s.id, SessionToken: token, IsAdmin: s.isAdmin, WrappedKey: r.wrappedKey, Members: members, Out: s.out,
+		IdleTimeout: h.cfg.IdleTimeout, IdleLeft: time.Until(r.idleAt), LifetimeLeft: time.Until(r.endAt),
+	}
 }
 
 // Message relays an opaque ciphertext to everyone else and resets the idle timer.

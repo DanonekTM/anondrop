@@ -170,9 +170,9 @@ func main() {
 	}
 	// Chat rooms live only in memory: a restart wipes them all, which is fine for temporary rooms.
 	chatHandler := handlers.NewChatHandler(chat.NewHub(chat.Config{
-		IdleTimeout: 30 * time.Minute,
-		SeatHold:    2 * time.Minute,
-		MaxRooms:    1000,
+		IdleTimeout: time.Duration(cfg.Chat.IdleTimeoutMinutes) * time.Minute,
+		SeatHold:    time.Duration(cfg.Chat.SeatHoldSeconds) * time.Second,
+		MaxRooms:    cfg.Chat.MaxRooms,
 	}), chatCaptcha, cfg.CORS.AllowedOrigins)
 
 	// Log startup information

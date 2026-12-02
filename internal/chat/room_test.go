@@ -462,3 +462,23 @@ func TestRenameUnderNewKey(t *testing.T) {
 		t.Fatalf("members %+v", late.Members)
 	}
 }
+
+func TestSessionReportsTimeLeft(t *testing.T) {
+	h := testHub(t, Config{IdleTimeout: 200 * time.Millisecond})
+	id := mustCreate(t, h, time.Hour)
+	a := mustJoin(t, h, admin(id))
+	if a.IdleTimeout != 200*time.Millisecond || a.IdleLeft <= 150*time.Millisecond || a.LifetimeLeft <= 59*time.Minute {
+		t.Fatalf("session times %v %v %v", a.IdleTimeout, a.IdleLeft, a.LifetimeLeft)
+	}
+
+	time.Sleep(100 * time.Millisecond)
+	if s := mustJoin(t, h, member(id, "sam")); s.IdleLeft > 120*time.Millisecond {
+		t.Fatalf("idle left %v should have dropped", s.IdleLeft)
+	}
+	if err := h.Message(id, a.SeatID, "ct"); err != nil {
+		t.Fatal(err)
+	}
+	if b := mustJoin(t, h, member(id, "bob")); b.IdleLeft <= 150*time.Millisecond {
+		t.Fatalf("idle left %v should reset after a message", b.IdleLeft)
+	}
+}

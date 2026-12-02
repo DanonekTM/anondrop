@@ -74,6 +74,9 @@ class FakeServer {
       sessionToken: m.token,
       isAdmin: m.isAdmin,
       members: this.members.map(({ seat, encName, isAdmin }) => ({ seat, encName, isAdmin })),
+      idleTimeoutMs: 1_800_000,
+      idleMs: 1_700_000,
+      lifetimeMs: 40_000_000,
     });
   }
 }
@@ -154,6 +157,7 @@ describe("ChatClient join", () => {
 
     expect(w.seat).toBe("S2");
     expect(w.isAdmin).toBe(false);
+    expect(w).toMatchObject({ idleTimeoutMs: 1_800_000, idleMs: 1_700_000, lifetimeMs: 40_000_000 });
     expect(w.members).toEqual([
       { seat: "S1", name: "Ann", isAdmin: true },
       { seat: "S2", name: "Sam", isAdmin: false },

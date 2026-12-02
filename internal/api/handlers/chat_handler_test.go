@@ -190,6 +190,10 @@ func TestChatAdminKeyGrantsAdminOnFreshConnection(t *testing.T) {
 	if w["isAdmin"] != true || w["sessionToken"] == "" || w["seat"] == "" {
 		t.Fatalf("welcome %v", w)
 	}
+	// Durations, not timestamps, so a wrong client clock doesn't matter.
+	if w["idleTimeoutMs"] != float64(time.Minute.Milliseconds()) || w["idleMs"].(float64) <= 0 || w["lifetimeMs"].(float64) <= float64(59*time.Minute.Milliseconds()) {
+		t.Fatalf("welcome times %v", w)
+	}
 }
 
 func TestChatWrongAdminKeyRejectedAndRateLimited(t *testing.T) {

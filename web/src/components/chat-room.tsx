@@ -20,7 +20,7 @@ import {
 import { InfoTip } from "@/components/info-tip";
 import { CHAT_NAME_MAX, CHAT_PASSWORD_MIN, PASSWORD_TIP } from "@/components/create-chat";
 import { chatSocketUrl } from "@/lib/api";
-import { cn } from "@/lib/utils";
+import { cn, formatTimeLeft } from "@/lib/utils";
 import { normalizeAdminKey } from "@/lib/chat-crypto";
 import {
   ChatClient,
@@ -29,6 +29,7 @@ import {
   type ChatJoinErrorCode,
   type EndReason,
   type Member,
+  type Welcome,
 } from "@/lib/chat-socket";
 import {
   clearRoom,
@@ -60,7 +61,7 @@ const JOIN_ERRORS: Record<ChatJoinErrorCode, string> = {
 };
 
 const END_TEXT: Record<EndReason, string> = {
-  idle: "The room was deleted after 30 minutes without messages.",
+  idle: "The room was deleted because no one wrote anything for a while.",
   lifetime: "The room reached its maximum lifetime and was deleted.",
   deleted: "The admin deleted the room.",
   left: "You left the room, or it was opened in another tab.",
@@ -159,6 +160,11 @@ export function ChatRoom({ roomId }: { roomId: string }) {
   const [confirming, setConfirming] = useState<"leave" | "clear">();
   const [pwDialog, setPwDialog] = useState(false);
   const [kickTarget, setKickTarget] = useState<Member>();
+  // Deadlines in this device's clock, built from the durations the server sends.
+  const [clock, setClock] = useState<{ idleAt: number; endAt: number; idleTimeoutMs: number }>();
+  const [now, setNow] = useState(() => Date.now());
+  const clockRef = useRef(clock);
+  clockRef.current = clock;
 
   const clientRef = useRef<ChatClient | undefined>(undefined);
   const membersRef = useRef<Member[]>([]);
@@ -168,6 +174,9 @@ export function ChatRoom({ roomId }: { roomId: string }) {
 
   const nameOf = (seat: string) => membersRef.current.find((m) => m.seat === seat)?.name ?? "Someone";
   const system = (text: string): Entry => ({ kind: "system", text, ts: Date.now() });
+  const startClock = (w: Welcome) =>
+    setClock({ idleAt: Date.now() + w.idleMs, endAt: Date.now() + w.lifetimeMs, idleTimeoutMs: w.idleTimeoutMs });
+  const activity = () => setClock((c) => c && { ...c, idleAt: Date.now() + c.idleTimeoutMs });
 
   const end = useCallback(
     (text: string) => {
@@ -195,6 +204,7 @@ export function ChatRoom({ roomId }: { roomId: string }) {
           break;
         case "msg":
           setEntries((es) => [...es, { kind: "msg", seat: e.seat, name: nameOf(e.seat), text: e.text, ts: e.ts, mine: false }]);
+          activity();
           break;
         case "cleared":
           deleteTranscript(roomId); // at once, so a reload right now can't bring the messages back
@@ -215,6 +225,7 @@ export function ChatRoom({ roomId }: { roomId: string }) {
           setReconnecting(e.status === "reconnecting");
           break;
         case "resumed":
+          startClock(e.welcome);
           setMembers(e.welcome.members);
           setMe((m) => m && { ...m, isAdmin: e.welcome.isAdmin });
           break;
@@ -230,6 +241,9 @@ export function ChatRoom({ roomId }: { roomId: string }) {
             setHasSession(true);
             setJoinError(END_TEXT.password_changed);
             setPhase({ kind: "join" });
+          } else if (e.reason === "idle" && clockRef.current) {
+            const minutes = Math.round(clockRef.current.idleTimeoutMs / 60_000);
+            end(`The room was deleted after ${minutes} minutes without messages.`);
           } else end(END_TEXT[e.reason]);
           break;
       }
@@ -261,6 +275,7 @@ export function ChatRoom({ roomId }: { roomId: string }) {
         if (opts.adminKey && w.isAdmin) saveAdminKey(roomId, opts.adminKey);
         const myName = w.members.find((m) => m.seat === w.seat)?.name ?? opts.name ?? "";
         setMe({ seat: w.seat, isAdmin: w.isAdmin, name: myName });
+        startClock(w);
         setMembers(w.members);
         // A reload brings back this tab's own copy; a fresh join starts empty.
         setEntries(saved?.entries.length ? saved.entries : [system("You joined")]);
@@ -301,6 +316,12 @@ export function ChatRoom({ roomId }: { roomId: string }) {
     bottomRef.current?.scrollIntoView({ block: "end" });
   }, [entries.length]);
 
+  useEffect(() => {
+    if (phase.kind !== "chat") return;
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [phase.kind]);
+
   const submitJoin = (e: React.FormEvent) => {
     e.preventDefault();
     if (!password) return setJoinError("Enter the room password.");
@@ -321,6 +342,7 @@ export function ChatRoom({ roomId }: { roomId: string }) {
       await client.send(body);
       setText("");
       setEntries((es) => [...es, { kind: "msg", seat: me.seat, name: me.name, text: body, ts: Date.now(), mine: true }]);
+      activity();
     } catch {
       toast.error("Not connected. Your message wasn't sent.");
     }
@@ -517,6 +539,23 @@ export function ChatRoom({ roomId }: { roomId: string }) {
           <div className="flex items-center text-xs text-muted-foreground">
             <span>To remove someone, use the × next to their name.</span>
             <InfoTip content="Removes this person and changes the room's key so they can't read new messages. You'll set a new password; share it only with people who should still be able to join." />
+          </div>
+        )}
+        {clock && (
+          <div className="flex flex-wrap items-center gap-x-3 text-xs text-muted-foreground" role="timer">
+            <span className="flex items-center">
+              <span>
+                Deleted in{" "}
+                <span className="font-mono text-foreground">{formatTimeLeft(Math.min(clock.idleAt, clock.endAt) - now)}</span>
+                {clock.idleAt < clock.endAt ? " unless someone writes" : ""}
+              </span>
+              <InfoTip
+                content={`Time until the room is deleted. Any message resets the ${Math.round(clock.idleTimeoutMs / 60_000)}-minute inactivity timer. The lifetime limit never resets.`}
+              />
+            </span>
+            <span>
+              Lifetime left: <span className="font-mono">{formatTimeLeft(clock.endAt - now)}</span>
+            </span>
           </div>
         )}
         {reconnecting && (

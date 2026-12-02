@@ -121,6 +121,9 @@ type frame struct {
 	Seat         string        `json:"seat,omitempty"`
 	IsAdmin      bool          `json:"isAdmin,omitempty"`
 	Members      []chat.Member `json:"members,omitempty"`
+	IdleTimeout  int64         `json:"idleTimeoutMs,omitempty"`
+	IdleLeft     int64         `json:"idleMs,omitempty"`
+	LifetimeLeft int64         `json:"lifetimeMs,omitempty"`
 	Code         string        `json:"code,omitempty"`
 }
 
@@ -229,7 +232,10 @@ func (h *ChatHandler) handshake(parent context.Context, conn *websocket.Conn) (*
 		})
 		switch {
 		case err == nil:
-			welcome := frame{Type: "welcome", Seat: sess.SeatID, SessionToken: sess.SessionToken, IsAdmin: sess.IsAdmin, Members: sess.Members}
+			welcome := frame{
+				Type: "welcome", Seat: sess.SeatID, SessionToken: sess.SessionToken, IsAdmin: sess.IsAdmin, Members: sess.Members,
+				IdleTimeout: sess.IdleTimeout.Milliseconds(), IdleLeft: sess.IdleLeft.Milliseconds(), LifetimeLeft: sess.LifetimeLeft.Milliseconds(),
+			}
 			if write(ctx, conn, welcome) != nil {
 				h.hub.Disconnect(roomID, sess.SeatID, sess.Out)
 				return nil, "", StatusBadRequest

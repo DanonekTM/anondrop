@@ -34,6 +34,10 @@ export interface Welcome {
   isAdmin: boolean;
   sessionToken: string;
   members: Member[];
+  // Durations, not timestamps, so a wrong device clock doesn't matter.
+  idleTimeoutMs: number; // any message resets the idle clock to this
+  idleMs: number;
+  lifetimeMs: number;
 }
 
 export type EndReason =
@@ -244,7 +248,15 @@ export class ChatClient {
       (f) => (this.inbox = this.inbox.then(() => this.onFrame(f))),
       (code) => (this.inbox = this.inbox.then(() => this.onClose(link, code))),
     );
-    return { seat: w.seat, isAdmin: w.isAdmin, sessionToken: w.sessionToken, members };
+    return {
+      seat: w.seat,
+      isAdmin: w.isAdmin,
+      sessionToken: w.sessionToken,
+      members,
+      idleTimeoutMs: w.idleTimeoutMs,
+      idleMs: w.idleMs,
+      lifetimeMs: w.lifetimeMs,
+    };
   }
 
   // Opens with the current key, falling back to the one before the last kick.

@@ -38,6 +38,11 @@ secrets:
   storage_path: "data/secrets"
   cleanup_interval_sec: 30 # Run cleanup every 30 seconds
 
+chat:
+  idle_timeout_minutes: 30 # a room with no messages for this long is deleted
+  seat_hold_seconds: 120 # a member who drops keeps their seat this long
+  max_rooms: 1000 # across the whole server; rooms live in memory
+
 redis:
   host: "localhost"
   port: 6379
