@@ -1,0 +1,459 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { toast } from "sonner";
+import { Eye, EyeOff, Send } from "lucide-react";
+import { Card } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { InfoTip } from "@/components/info-tip";
+import { CHAT_NAME_MAX, PASSWORD_TIP } from "@/components/create-chat";
+import { chatSocketUrl } from "@/lib/api";
+import { cn } from "@/lib/utils";
+import { normalizeAdminKey } from "@/lib/chat-crypto";
+import {
+  ChatClient,
+  ChatJoinError,
+  type ChatEvent,
+  type ChatJoinErrorCode,
+  type EndReason,
+  type Member,
+} from "@/lib/chat-socket";
+import {
+  clearRoom,
+  loadAdminKey,
+  loadSessionToken,
+  loadTranscript,
+  saveAdminKey,
+  saveSessionToken,
+  saveTranscript,
+  takeHandoff,
+  type Entry,
+  type Handoff,
+  type Transcript,
+} from "@/lib/chat-storage";
+
+const MAX_TEXT = 4000;
+const MAX_MEMBERS = 5;
+
+const JOIN_ERRORS: Record<ChatJoinErrorCode, string> = {
+  not_found: "This room doesn't exist or has been deleted.",
+  wrong_password: "Wrong password.",
+  name_taken: "That name is taken. Pick another one.",
+  name_required: "Enter your name.",
+  bad_admin_key: "Wrong admin key.",
+  full: "The room is full (5 people).",
+  rate_limited: "Too many attempts. Wait a minute and try again.",
+  network: "Couldn't connect. Check your connection and try again.",
+};
+
+const END_TEXT: Record<EndReason, string> = {
+  idle: "The room was deleted after 30 minutes without messages.",
+  lifetime: "The room reached its maximum lifetime and was deleted.",
+  deleted: "The admin deleted the room.",
+  left: "You left the room, or it was opened in another tab.",
+  not_found: "This room doesn't exist anymore.",
+  network: "Lost the connection to the room.",
+};
+
+type Phase =
+  | { kind: "join" }
+  | { kind: "connecting" }
+  | { kind: "chat" }
+  | { kind: "ended"; text: string };
+
+export function ChatRoom({ roomId }: { roomId: string }) {
+  const [phase, setPhase] = useState<Phase>({ kind: "join" });
+  // ChatRoom only renders in the browser (the room ID comes from the URL fragment).
+  const [hasSession, setHasSession] = useState(() => Boolean(loadSessionToken(roomId)));
+  const [name, setName] = useState("");
+  const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [adminKeyInput, setAdminKeyInput] = useState("");
+  const [joinError, setJoinError] = useState("");
+
+  const [me, setMe] = useState<{ seat: string; isAdmin: boolean; name: string }>();
+  const [members, setMembers] = useState<Member[]>([]);
+  const [entries, setEntries] = useState<Entry[]>([]);
+  const [reconnecting, setReconnecting] = useState(false);
+  const [text, setText] = useState("");
+  const [confirmLeave, setConfirmLeave] = useState(false);
+
+  const clientRef = useRef<ChatClient | undefined>(undefined);
+  const membersRef = useRef<Member[]>([]);
+  const handoffRef = useRef<Handoff | undefined>(undefined);
+  const bottomRef = useRef<HTMLDivElement>(null);
+  membersRef.current = members;
+
+  const nameOf = (seat: string) => membersRef.current.find((m) => m.seat === seat)?.name ?? "Someone";
+  const system = (text: string): Entry => ({ kind: "system", text, ts: Date.now() });
+
+  const end = useCallback(
+    (text: string) => {
+      clientRef.current?.close();
+      clientRef.current = undefined;
+      clearRoom(roomId);
+      setEntries([]); // drop decrypted messages from memory
+      setMembers([]);
+      setMe(undefined);
+      setPhase({ kind: "ended", text });
+    },
+    [roomId],
+  );
+
+  const onEvent = useCallback(
+    (e: ChatEvent) => {
+      switch (e.type) {
+        case "joined":
+          setMembers((ms) => [...ms.filter((m) => m.seat !== e.member.seat), e.member]);
+          setEntries((es) => [...es, system(`${e.member.name} joined`)]);
+          break;
+        case "left":
+          setEntries((es) => [...es, system(`${nameOf(e.seat)} left`)]);
+          setMembers((ms) => ms.filter((m) => m.seat !== e.seat));
+          break;
+        case "msg":
+          setEntries((es) => [...es, { kind: "msg", seat: e.seat, name: nameOf(e.seat), text: e.text, ts: e.ts, mine: false }]);
+          break;
+        case "error":
+          if (e.code === "too_long") toast.error(`Messages can be at most ${MAX_TEXT} characters.`);
+          break;
+        case "status":
+          setReconnecting(e.status === "reconnecting");
+          break;
+        case "resumed":
+          setMembers(e.welcome.members);
+          setMe((m) => m && { ...m, isAdmin: e.welcome.isAdmin });
+          break;
+        case "ended":
+          end(END_TEXT[e.reason]);
+          break;
+      }
+    },
+    [end], // nameOf reads a ref, so this never goes stale
+  );
+
+  const join = useCallback(
+    async (opts: { password: string; name?: string; adminKey?: string }) => {
+      setJoinError("");
+      setPhase({ kind: "connecting" });
+      clientRef.current?.close();
+      const client = new ChatClient(roomId, onEvent, { url: chatSocketUrl() });
+      clientRef.current = client;
+
+      let saved: Transcript | undefined;
+      try {
+        const w = await client.join({
+          password: opts.password,
+          name: opts.name,
+          adminKey: opts.adminKey ?? loadAdminKey(roomId) ?? undefined,
+          sessionToken: loadSessionToken(roomId) ?? undefined,
+          savedName: async (k) => (saved = await loadTranscript(roomId, k))?.name,
+        });
+        if (clientRef.current !== client) return;
+        if (!saved) saved = await loadTranscript(roomId, client.key!);
+
+        saveSessionToken(roomId, w.sessionToken);
+        if (opts.adminKey && w.isAdmin) saveAdminKey(roomId, opts.adminKey);
+        const myName = w.members.find((m) => m.seat === w.seat)?.name ?? opts.name ?? "";
+        setMe({ seat: w.seat, isAdmin: w.isAdmin, name: myName });
+        setMembers(w.members);
+        // A reload brings back this tab's own copy; a fresh join starts empty.
+        setEntries(saved?.entries.length ? saved.entries : [system("You joined")]);
+        setPassword("");
+        setAdminKeyInput("");
+        setPhase({ kind: "chat" });
+      } catch (err) {
+        if (clientRef.current !== client) return;
+        clientRef.current = undefined;
+        const code = err instanceof ChatJoinError ? err.code : "network";
+        if (code === "not_found") clearRoom(roomId);
+        if (code === "name_required") setHasSession(false);
+        setJoinError(JOIN_ERRORS[code]);
+        setPhase({ kind: "join" });
+      }
+    },
+    [roomId, onEvent],
+  );
+
+  // The creator arrives with password and name handed over in memory.
+  useEffect(() => {
+    handoffRef.current ??= takeHandoff(roomId);
+    const h = handoffRef.current;
+    if (h) void join({ password: h.password, name: h.name });
+  }, [roomId, join]);
+
+  useEffect(() => () => clientRef.current?.close(), []);
+
+  // Save this tab's chat, encrypted under K, so a reload can restore it.
+  useEffect(() => {
+    const k = clientRef.current?.key;
+    if (phase.kind !== "chat" || !k || !me) return;
+    const t = setTimeout(() => void saveTranscript(roomId, k, { name: me.name, entries }), 300);
+    return () => clearTimeout(t);
+  }, [entries, me, phase.kind, roomId]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ block: "end" });
+  }, [entries.length]);
+
+  const submitJoin = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!password) return setJoinError("Enter the room password.");
+    if (!hasSession && !name.trim()) return setJoinError("Enter your name.");
+    let adminKey: string | undefined;
+    if (adminKeyInput.trim()) {
+      adminKey = normalizeAdminKey(adminKeyInput) ?? undefined;
+      if (!adminKey) return setJoinError("That doesn't look like an admin key (ADM-XXXX-XXXX-XXXX-XXXX-XXXX).");
+    }
+    void join({ password, name: hasSession ? undefined : name.trim(), adminKey });
+  };
+
+  const sendMessage = async () => {
+    const body = text.trim();
+    const client = clientRef.current;
+    if (!body || !client || !me || body.length > MAX_TEXT) return;
+    try {
+      await client.send(body);
+      setText("");
+      setEntries((es) => [...es, { kind: "msg", seat: me.seat, name: me.name, text: body, ts: Date.now(), mine: true }]);
+    } catch {
+      toast.error("Not connected. Your message wasn't sent.");
+    }
+  };
+
+  const leave = () => {
+    const wasAdmin = me?.isAdmin;
+    clientRef.current?.leave();
+    setConfirmLeave(false);
+    end(wasAdmin ? "You deleted the room. Everything in it is gone." : "You left the room.");
+  };
+
+  if (phase.kind === "ended") {
+    return (
+      <Card className="p-8 shadow-lg border-2 text-center space-y-4">
+        <h1 className="text-xl font-semibold">Chat ended</h1>
+        <p className="text-muted-foreground">{phase.text}</p>
+        <Button asChild variant="outline">
+          <Link href="/">Back to AnonDrop</Link>
+        </Button>
+      </Card>
+    );
+  }
+
+  if (phase.kind !== "chat") {
+    const connecting = phase.kind === "connecting";
+    return (
+      <Card className="p-8 shadow-lg border-2">
+        <form onSubmit={submitJoin} className="space-y-6">
+          <div>
+            <h1 className="text-xl font-semibold">Join private chat</h1>
+            <p className="text-sm text-muted-foreground mt-1">
+              {hasSession
+                ? "Enter the password again to get back into the room."
+                : "You'll only see messages sent after you join."}
+            </p>
+          </div>
+
+          {!hasSession && (
+            <div className="space-y-2">
+              <Label htmlFor="join-name">Your name</Label>
+              <Input
+                id="join-name"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                maxLength={CHAT_NAME_MAX}
+                autoComplete="off"
+                disabled={connecting}
+              />
+            </div>
+          )}
+
+          <div className="space-y-2">
+            <div className="flex items-center">
+              <Label htmlFor="join-password">Room password</Label>
+              <InfoTip content={PASSWORD_TIP} />
+            </div>
+            <div className="relative">
+              <Input
+                id="join-password"
+                type={showPassword ? "text" : "password"}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                autoComplete="off"
+                disabled={connecting}
+              />
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="absolute right-0 top-0 h-full px-3 hover:bg-transparent"
+                onClick={() => setShowPassword(!showPassword)}
+              >
+                {showPassword ? <EyeOff className="h-4 w-4 text-muted-foreground" /> : <Eye className="h-4 w-4 text-muted-foreground" />}
+                <span className="sr-only">{showPassword ? "Hide password" : "Show password"}</span>
+              </Button>
+            </div>
+          </div>
+
+          {!hasSession && (
+            <div className="space-y-2">
+              <div className="flex items-center">
+                <Label htmlFor="join-admin-key">Admin key (optional)</Label>
+                <InfoTip content="Only for the room's creator. Leave empty to join as a member." />
+              </div>
+              <Input
+                id="join-admin-key"
+                value={adminKeyInput}
+                onChange={(e) => setAdminKeyInput(e.target.value)}
+                placeholder="ADM-XXXX-XXXX-XXXX-XXXX-XXXX"
+                autoComplete="off"
+                spellCheck={false}
+                className="font-mono"
+                disabled={connecting}
+              />
+            </div>
+          )}
+
+          {joinError && (
+            <p role="alert" className="text-sm text-destructive">
+              {joinError}
+            </p>
+          )}
+
+          <Button type="submit" className="w-full" disabled={connecting}>
+            {connecting ? "Joining..." : "Join"}
+          </Button>
+        </form>
+      </Card>
+    );
+  }
+
+  const admin = members.find((m) => m.isAdmin);
+
+  return (
+    <Card className="shadow-lg border-2 flex flex-col h-[calc(100dvh-4rem)] md:h-[calc(100dvh-6rem)]">
+      <div className="p-4 border-b space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center text-sm text-muted-foreground">
+            <span>
+              {members.length}/{MAX_MEMBERS} people
+            </span>
+            <InfoTip content="Up to 5 people, including the admin." />
+          </div>
+          <div className="flex items-center">
+            <Button type="button" variant="outline" size="sm" onClick={() => setConfirmLeave(true)}>
+              {me?.isAdmin ? "Leave group" : "Leave"}
+            </Button>
+            {me?.isAdmin && <InfoTip content="Deletes the room and everything in it for everyone." />}
+          </div>
+        </div>
+        <ul className="flex flex-wrap gap-2 text-sm" aria-label="People in this room">
+          {members.map((m) => (
+            <li key={m.seat} className="flex items-center rounded-full bg-muted px-3 py-1">
+              <span className="truncate max-w-[10rem]">{m.name}</span>
+              {m.seat === me?.seat && <span className="ml-1 text-muted-foreground">(you)</span>}
+              {m.isAdmin && (
+                <span className="ml-2 rounded bg-primary px-1.5 text-xs text-primary-foreground">Admin</span>
+              )}
+              {m === admin && <InfoTip content="Room creator. Can remove people, clear the chat and delete the room." />}
+            </li>
+          ))}
+        </ul>
+        {reconnecting && (
+          <p role="status" className="text-sm text-muted-foreground">
+            Connection lost. Reconnecting...
+          </p>
+        )}
+      </div>
+
+      <div className="flex-1 overflow-y-auto p-4 space-y-2" aria-live="polite">
+        {entries.map((e, i) =>
+          e.kind === "system" ? (
+            <p key={i} className="text-center text-xs text-muted-foreground">
+              {e.text}
+            </p>
+          ) : (
+            <div key={i} className={cn("flex flex-col", e.mine ? "items-end" : "items-start")}>
+              {!e.mine && <span className="text-xs text-muted-foreground mb-0.5">{e.name}</span>}
+              <p
+                className={cn(
+                  "max-w-[85%] rounded-lg px-3 py-2 whitespace-pre-wrap break-words",
+                  e.mine ? "bg-primary text-primary-foreground" : "bg-muted",
+                )}
+              >
+                {e.text}
+              </p>
+            </div>
+          ),
+        )}
+        <div ref={bottomRef} />
+      </div>
+
+      <form
+        className="p-4 border-t flex items-end gap-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void sendMessage();
+        }}
+      >
+        <div className="flex-1">
+          <Textarea
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                void sendMessage();
+              }
+            }}
+            maxLength={MAX_TEXT}
+            rows={2}
+            placeholder="Write a message"
+            aria-label="Message"
+            className="min-h-[2.5rem] resize-none"
+          />
+          <p className="text-xs text-muted-foreground text-right mt-1">
+            {text.length}/{MAX_TEXT}
+          </p>
+        </div>
+        <Button type="submit" size="icon" disabled={!text.trim() || reconnecting} className="mb-5">
+          <Send className="h-4 w-4" />
+          <span className="sr-only">Send</span>
+        </Button>
+      </form>
+
+      <Dialog open={confirmLeave} onOpenChange={setConfirmLeave}>
+        <DialogContent className="w-[calc(100%-2rem)] sm:max-w-md mx-auto">
+          <DialogHeader className="!text-left">
+            <DialogTitle>{me?.isAdmin ? "Delete the room for everyone?" : "Leave the room?"}</DialogTitle>
+            <DialogDescription className="text-left">
+              {me?.isAdmin
+                ? "You're the admin, so leaving deletes the room and everything in it for everyone. This can't be undone."
+                : "Your seat is freed and the others see that you left. You'd need the password to come back."}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="gap-2">
+            <Button variant="outline" onClick={() => setConfirmLeave(false)}>
+              Cancel
+            </Button>
+            <Button variant="destructive" onClick={leave}>
+              {me?.isAdmin ? "Delete room" : "Leave"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </Card>
+  );
+}

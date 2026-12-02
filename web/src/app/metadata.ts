@@ -82,6 +82,17 @@ export const viewMetadata: Metadata = {
   },
 };
 
+// Chat page metadata
+export const chatMetadata: Metadata = {
+  title: 'AnonDrop.link - Private Chat',
+  description: 'A temporary end-to-end encrypted group chat.',
+  robots: { index: false, follow: false },
+  openGraph: {
+    title: 'Private Chat',
+    description: 'A temporary end-to-end encrypted group chat.',
+  },
+};
+
 // 404 page metadata
 export const notFoundMetadata: Metadata = {
   title: '404 - Page Not Found',

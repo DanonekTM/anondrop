@@ -170,7 +170,7 @@ func main() {
 		IdleTimeout: 30 * time.Minute,
 		SeatHold:    2 * time.Minute,
 		MaxRooms:    1000,
-	}), chatCaptcha)
+	}), chatCaptcha, cfg.CORS.AllowedOrigins)
 
 	// Log startup information
 	envVars := map[string]string{

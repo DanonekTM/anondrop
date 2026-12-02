@@ -43,7 +43,7 @@ func chatServerWithCaptcha(t *testing.T, cfg chat.Config, verifier captcha.Turns
 	}
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	h := NewChatHandler(chat.NewHub(cfg), verifier)
+	h := NewChatHandler(chat.NewHub(cfg), verifier, []string{"http://localhost:3000"})
 	r.POST("/api/chat", h.CreateRoom)
 	r.GET("/api/chat/ws", h.Socket)
 	srv := httptest.NewServer(r)
@@ -379,4 +379,40 @@ func TestChatCreateRequiresCaptchaWhenEnabled(t *testing.T) {
 	if code := post("good"); code != http.StatusCreated {
 		t.Fatalf("good captcha: status %d, want 201", code)
 	}
+}
+
+func TestChatAllowsConfiguredOriginsOnly(t *testing.T) {
+	srv := chatServer(t, chat.Config{})
+	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/chat/ws"
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	ok, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPHeader: http.Header{"Origin": {"http://localhost:3000"}}})
+	if err != nil {
+		t.Fatalf("allowed origin refused: %v", err)
+	}
+	ok.CloseNow()
+
+	if c, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPHeader: http.Header{"Origin": {"https://evil.example"}}}); err == nil {
+		c.CloseNow()
+		t.Fatal("foreign origin was accepted")
+	}
+}
+
+func TestChatJoinWithoutNameAsksForOne(t *testing.T) {
+	srv := chatServer(t, chat.Config{})
+	room := createRoom(t, srv, "1h")
+	c := dial(t, srv)
+	c.send(map[string]any{"type": "hello", "roomId": room})
+	c.expect("salt")
+	c.send(map[string]any{"type": "auth", "joinToken": tJoin})
+	c.expect("key")
+	c.send(map[string]any{"type": "join", "sessionToken": "expired"})
+	if e := c.expect("error"); e["code"] != "name_required" {
+		t.Fatalf("got %v", e)
+	}
+	named := asMember("sam")
+	named["type"] = "join"
+	c.send(named)
+	c.expect("welcome")
 }

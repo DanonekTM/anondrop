@@ -31,6 +31,7 @@ var (
 	ErrNameTaken    = errors.New("name is taken")
 	ErrTooManyRooms = errors.New("too many rooms")
 	ErrRateLimited  = errors.New("too many attempts")
+	ErrNameRequired = errors.New("name required") // a new seat needs a name; a held seat doesn't
 )
 
 type Reason string
@@ -205,6 +206,9 @@ func (h *Hub) Join(req JoinRequest) (*Session, error) {
 		}
 	}
 
+	if req.EncName == "" || req.NameHMAC == "" {
+		return nil, ErrNameRequired
+	}
 	if len(r.seats) >= MaxMembers {
 		return nil, ErrRoomFull
 	}

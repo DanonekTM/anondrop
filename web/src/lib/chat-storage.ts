@@ -1,9 +1,14 @@
+import { open, seal, type RoomKey } from "./chat-crypto";
+
 // Everything the chat keeps in the browser goes through here, so Evacuate can wipe it all.
 // All keys share one prefix; the room key K itself is never stored.
 
 export const CHAT_STORAGE_PREFIX = "anondrop-chat:";
 
-const adminKeyKey = (roomId: string) => `${CHAT_STORAGE_PREFIX}${roomId}:admin`;
+const roomPrefix = (roomId: string) => `${CHAT_STORAGE_PREFIX}${roomId}:`;
+const adminKeyKey = (roomId: string) => `${roomPrefix(roomId)}admin`;
+const sessionKey = (roomId: string) => `${roomPrefix(roomId)}session`;
+const transcriptKey = (roomId: string) => `${roomPrefix(roomId)}saved`;
 
 export function saveAdminKey(roomId: string, adminKey: string) {
   sessionStorage.setItem(adminKeyKey(roomId), adminKey);
@@ -31,4 +36,45 @@ export function takeHandoff(roomId: string): Handoff | undefined {
   const h = handoff;
   handoff = undefined;
   return h;
+}
+
+export function saveSessionToken(roomId: string, token: string) {
+  sessionStorage.setItem(sessionKey(roomId), token);
+}
+
+export function loadSessionToken(roomId: string): string | null {
+  return sessionStorage.getItem(sessionKey(roomId));
+}
+
+export type Entry =
+  | { kind: "msg"; seat: string; name: string; text: string; ts: number; mine: boolean }
+  | { kind: "system"; text: string; ts: number };
+
+// The tab's own copy of the chat plus the user's name, so a reload can restore both.
+export interface Transcript {
+  name: string;
+  entries: Entry[];
+}
+
+export const MAX_SAVED_ENTRIES = 500;
+
+export async function saveTranscript(roomId: string, k: RoomKey, t: Transcript) {
+  const sealed = await seal(k, { name: t.name, entries: t.entries.slice(-MAX_SAVED_ENTRIES) });
+  sessionStorage.setItem(transcriptKey(roomId), sealed);
+}
+
+export async function loadTranscript(roomId: string, k: RoomKey): Promise<Transcript | undefined> {
+  const sealed = sessionStorage.getItem(transcriptKey(roomId));
+  if (!sealed) return undefined;
+  try {
+    return await open<Transcript>(k, sealed);
+  } catch {
+    return undefined; // saved under an older key or tampered with
+  }
+}
+
+export function clearRoom(roomId: string) {
+  const prefix = roomPrefix(roomId);
+  const keys = Array.from({ length: sessionStorage.length }, (_, i) => sessionStorage.key(i));
+  for (const key of keys) if (key?.startsWith(prefix)) sessionStorage.removeItem(key);
 }

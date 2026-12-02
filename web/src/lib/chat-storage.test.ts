@@ -1,5 +1,18 @@
 import { beforeEach, describe, expect, it } from "@jest/globals";
-import { loadAdminKey, saveAdminKey, setHandoff, takeHandoff } from "./chat-storage";
+import {
+  clearRoom,
+  loadAdminKey,
+  loadSessionToken,
+  loadTranscript,
+  MAX_SAVED_ENTRIES,
+  saveAdminKey,
+  saveSessionToken,
+  saveTranscript,
+  setHandoff,
+  takeHandoff,
+  type Entry,
+} from "./chat-storage";
+import { generateRoomKey } from "./chat-crypto";
 
 class MemoryStorage {
   data = new Map<string, string>();
@@ -32,5 +45,53 @@ describe("chat-storage", () => {
   it("never writes the handoff to storage", () => {
     setHandoff({ roomId: "ROOM1", password: "pw-0123456789", name: "Ann" });
     expect(sessionStorage.length).toBe(0);
+  });
+});
+
+describe("chat-storage: saved chat for reloads", () => {
+  it("round-trips the transcript under K and stores only ciphertext", async () => {
+    const k = await generateRoomKey();
+    const entries: Entry[] = [{ kind: "msg", seat: "S1", name: "Sam", text: "secret words", ts: 1, mine: false }];
+    await saveTranscript("ROOM1", k, { name: "Ann", entries });
+
+    expect(await loadTranscript("ROOM1", k)).toEqual({ name: "Ann", entries });
+    const raw = [...(sessionStorage as unknown as MemoryStorage).data.values()].join(" ");
+    expect(raw).not.toContain("secret words");
+    expect(raw).not.toContain("Ann");
+  });
+
+  it("returns undefined under a different key or when nothing is saved", async () => {
+    const k = await generateRoomKey();
+    await saveTranscript("ROOM1", k, { name: "Ann", entries: [] });
+
+    expect(await loadTranscript("ROOM1", await generateRoomKey())).toBeUndefined();
+    expect(await loadTranscript("ROOM2", k)).toBeUndefined();
+  });
+
+  it("keeps only the last 500 entries", async () => {
+    const k = await generateRoomKey();
+    const entries: Entry[] = Array.from({ length: MAX_SAVED_ENTRIES + 20 }, (_, i) => ({ kind: "system", text: `n${i}`, ts: i }));
+    await saveTranscript("ROOM1", k, { name: "Ann", entries });
+
+    const got = await loadTranscript("ROOM1", k);
+    expect(got?.entries).toHaveLength(MAX_SAVED_ENTRIES);
+    expect(got?.entries[0]).toEqual({ kind: "system", text: "n20", ts: 20 });
+  });
+
+  it("clearRoom removes everything for that room and nothing else", async () => {
+    const k = await generateRoomKey();
+    saveAdminKey("ROOM1", "ADM-1");
+    saveSessionToken("ROOM1", "tok");
+    await saveTranscript("ROOM1", k, { name: "Ann", entries: [] });
+    saveSessionToken("ROOM2", "other");
+    sessionStorage.setItem("unrelated", "x");
+
+    clearRoom("ROOM1");
+
+    expect(loadAdminKey("ROOM1")).toBeNull();
+    expect(loadSessionToken("ROOM1")).toBeNull();
+    expect(await loadTranscript("ROOM1", k)).toBeUndefined();
+    expect(loadSessionToken("ROOM2")).toBe("other");
+    expect(sessionStorage.getItem("unrelated")).toBe("x");
   });
 });

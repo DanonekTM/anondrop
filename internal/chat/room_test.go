@@ -329,3 +329,11 @@ func TestGlobalRoomCap(t *testing.T) {
 	h.Destroy(id, ReasonDeleted)
 	mustCreate(t, h, time.Hour)
 }
+
+func TestFreshJoinNeedsAName(t *testing.T) {
+	h := testHub(t, Config{})
+	id := mustCreate(t, h, time.Hour)
+	if _, err := h.Join(JoinRequest{RoomID: id, JoinToken: joinTok, SessionToken: "stale"}); !errors.Is(err, ErrNameRequired) {
+		t.Fatalf("got %v, want ErrNameRequired", err)
+	}
+}

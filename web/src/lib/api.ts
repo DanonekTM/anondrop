@@ -91,3 +91,9 @@ export async function createChatRoom(data: CreateChatRoomRequest): Promise<{ roo
 
   return response.json();
 }
+
+// Same origin in production (nginx proxies /api); NEXT_PUBLIC_API_URL in dev.
+export function chatSocketUrl(): string {
+  const base = API_URL || window.location.origin;
+  return base.replace(/^http/, "ws") + "/api/chat/ws";
+}

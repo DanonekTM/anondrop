@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/coder/websocket"
@@ -44,10 +45,19 @@ var chatLifetimes = map[string]time.Duration{
 type ChatHandler struct {
 	hub     *chat.Hub
 	captcha captcha.TurnstileVerifier // nil when captcha is disabled
+	origins []string                  // extra hosts allowed to open the socket; same-origin always is
 }
 
-func NewChatHandler(hub *chat.Hub, verifier captcha.TurnstileVerifier) *ChatHandler {
-	return &ChatHandler{hub: hub, captcha: verifier}
+// NewChatHandler takes the CORS allowed origins (full URLs) so a dev frontend on
+// another port can connect; every other cross-site page is refused.
+func NewChatHandler(hub *chat.Hub, verifier captcha.TurnstileVerifier, allowedOrigins []string) *ChatHandler {
+	var hosts []string
+	for _, o := range allowedOrigins {
+		if u, err := url.Parse(o); err == nil && u.Host != "" {
+			hosts = append(hosts, u.Host)
+		}
+	}
+	return &ChatHandler{hub: hub, captcha: verifier, origins: hosts}
 }
 
 type createRoomRequest struct {
@@ -129,7 +139,7 @@ func (f frame) tooBig() bool {
 //	hello{roomId} → salt;  auth{joinToken} → key{wrappedKey};  join{...} → welcome | error
 //	then: msg{data} relayed to others; leave; server pushes joined/left/msg/destroyed
 func (h *ChatHandler) Socket(c *gin.Context) {
-	conn, err := websocket.Accept(c.Writer, c.Request, nil)
+	conn, err := websocket.Accept(c.Writer, c.Request, &websocket.AcceptOptions{OriginPatterns: h.origins})
 	if err != nil {
 		return // Accept already wrote the HTTP error
 	}
@@ -227,6 +237,8 @@ func (h *ChatHandler) handshake(parent context.Context, conn *websocket.Conn) (*
 			err = write(ctx, conn, frame{Type: "error", Code: "name_taken"})
 		case errors.Is(err, chat.ErrBadAdminKey):
 			err = write(ctx, conn, frame{Type: "error", Code: "bad_admin_key"})
+		case errors.Is(err, chat.ErrNameRequired):
+			err = write(ctx, conn, frame{Type: "error", Code: "name_required"})
 		case errors.Is(err, chat.ErrRoomFull):
 			return nil, "", StatusRoomFull
 		case errors.Is(err, chat.ErrRateLimited):
