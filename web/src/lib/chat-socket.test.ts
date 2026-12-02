@@ -197,6 +197,17 @@ describe("ChatClient join", () => {
     await until(() => server.last.closed);
   });
 
+  it("re-sends its name under the current key when reclaiming a seat", async () => {
+    const { server, client } = setup();
+    await addMember(server, "Sam");
+
+    await client.join({ password: PASSWORD, sessionToken: "pre1", name: "Sam" });
+
+    const join = server.received.find((f) => f.type === "join")!;
+    expect(join.sessionToken).toBe("pre1");
+    expect(await open(k, join.encName as string)).toBe("Sam");
+  });
+
   it("after a reload, takes the name from the saved chat once K is known", async () => {
     const { server, client } = setup();
     let gotKey: RoomKey | undefined;

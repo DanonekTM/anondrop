@@ -170,9 +170,14 @@ export function ChatRoom({ roomId }: { roomId: string }) {
   const clientRef = useRef<ChatClient | undefined>(undefined);
   const [saver] = useState(() => createTranscriptSaver(roomId));
   const membersRef = useRef<Member[]>([]);
+  // Our name, kept in memory across "the password changed, enter the new one", so the
+  // rejoin can re-send it under the current key (the saved chat may be under an old one).
+  const rejoinNameRef = useRef<string | undefined>(undefined);
   const handoffRef = useRef<Handoff | undefined>(undefined);
   const bottomRef = useRef<HTMLDivElement>(null);
   membersRef.current = members;
+  const seatRef = useRef<string | undefined>(undefined);
+  seatRef.current = me?.seat;
 
   const nameOf = (seat: string) => membersRef.current.find((m) => m.seat === seat)?.name ?? "Someone";
   const system = (text: string): Entry => ({ kind: "system", text, ts: Date.now() });
@@ -236,6 +241,7 @@ export function ChatRoom({ roomId }: { roomId: string }) {
         case "ended":
           if (e.reason === "password_changed") {
             // Not the end: the seat is held, and the new password brings back seat and saved chat.
+            rejoinNameRef.current = membersRef.current.find((m) => m.seat === seatRef.current)?.name;
             clientRef.current?.close();
             clientRef.current = undefined;
             saver.cancel();
@@ -268,7 +274,7 @@ export function ChatRoom({ roomId }: { roomId: string }) {
       try {
         const w = await client.join({
           password: opts.password,
-          name: opts.name,
+          name: opts.name ?? rejoinNameRef.current,
           adminKey: opts.adminKey ?? loadAdminKey(roomId) ?? undefined,
           sessionToken: loadSessionToken(roomId) ?? undefined,
           savedName: async (k) => (saved = await loadTranscript(roomId, k))?.name,
