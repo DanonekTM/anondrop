@@ -18,12 +18,19 @@ const MaxMembers = 5
 
 const outBuffer = 64
 
+// Wrong admin keys allowed per room per window; counted per room so new sockets can't reset it.
+const (
+	adminTries     = 5
+	adminTryWindow = time.Minute
+)
+
 var (
 	ErrNotFound     = errors.New("room not found") // also returned for a wrong join token
 	ErrBadAdminKey  = errors.New("wrong admin key")
 	ErrRoomFull     = errors.New("room is full")
 	ErrNameTaken    = errors.New("name is taken")
 	ErrTooManyRooms = errors.New("too many rooms")
+	ErrRateLimited  = errors.New("too many attempts")
 )
 
 type Reason string
@@ -92,6 +99,8 @@ type room struct {
 	adminHash  [32]byte
 	seats      map[string]*seat
 	idleAt     time.Time
+	adminFails int
+	adminReset time.Time
 	idle       *time.Timer
 	lifetime   *time.Timer
 }
@@ -138,6 +147,27 @@ func (h *Hub) Exists(id string) bool {
 	return h.rooms[id] != nil
 }
 
+// Salt is handed out by room ID alone so the client can derive the join token.
+func (h *Hub) Salt(roomID string) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if r := h.rooms[roomID]; r != nil {
+		return r.salt, nil
+	}
+	return "", ErrNotFound
+}
+
+// Unlock returns wrap(K) only to someone who proves the password via the join token.
+func (h *Hub) Unlock(roomID, joinToken string) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r := h.rooms[roomID]
+	if r == nil || !hashEq(r.joinHash, hash(joinToken)) {
+		return "", ErrNotFound
+	}
+	return r.wrappedKey, nil
+}
+
 func (h *Hub) Join(req JoinRequest) (*Session, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -157,7 +187,14 @@ func (h *Hub) Join(req JoinRequest) (*Session, error) {
 	}
 
 	if req.AdminKey != "" {
+		if now := time.Now(); now.After(r.adminReset) {
+			r.adminFails, r.adminReset = 0, now.Add(adminTryWindow)
+		}
+		if r.adminFails >= adminTries {
+			return nil, ErrRateLimited
+		}
 		if !hashEq(r.adminHash, hash(req.AdminKey)) {
+			r.adminFails++
 			return nil, ErrBadAdminKey
 		}
 		// New device or tab: the admin key takes over the existing admin seat.

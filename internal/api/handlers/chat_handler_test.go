@@ -1,0 +1,352 @@
+package handlers
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+	"github.com/gin-gonic/gin"
+
+	"secrets-share/internal/chat"
+)
+
+const (
+	tJoin  = "join-token"
+	tAdmin = "ADM-AAAA-BBBB-CCCC-DDDD-EEEE"
+)
+
+func chatServer(t *testing.T, cfg chat.Config) *httptest.Server {
+	t.Helper()
+	if cfg.IdleTimeout == 0 {
+		cfg.IdleTimeout = time.Minute
+	}
+	if cfg.SeatHold == 0 {
+		cfg.SeatHold = time.Minute
+	}
+	if cfg.MaxRooms == 0 {
+		cfg.MaxRooms = 100
+	}
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	h := NewChatHandler(chat.NewHub(cfg))
+	r.POST("/api/chat", h.CreateRoom)
+	r.GET("/api/chat/ws", h.Socket)
+	srv := httptest.NewServer(r)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func createRoom(t *testing.T, srv *httptest.Server, lifetime string) string {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{
+		"salt": "c2FsdA==", "wrappedKey": "d3JhcHBlZA==", "joinToken": tJoin, "adminKey": tAdmin, "lifetime": lifetime,
+	})
+	resp, err := http.Post(srv.URL+"/api/chat", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out struct{ RoomID string }
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	if resp.StatusCode != http.StatusCreated || out.RoomID == "" {
+		t.Fatalf("create: status %d, body %+v", resp.StatusCode, out)
+	}
+	return out.RoomID
+}
+
+type client struct {
+	t    *testing.T
+	conn *websocket.Conn
+}
+
+func dial(t *testing.T, srv *httptest.Server) *client {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api/chat/ws", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.CloseNow() })
+	return &client{t: t, conn: conn}
+}
+
+func (c *client) send(f map[string]any) {
+	c.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := wsjson.Write(ctx, c.conn, f); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+func (c *client) read() (map[string]any, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var f map[string]any
+	err := wsjson.Read(ctx, c.conn, &f)
+	return f, err
+}
+
+func (c *client) expect(typ string) map[string]any {
+	c.t.Helper()
+	f, err := c.read()
+	if err != nil {
+		c.t.Fatalf("waiting for %q: %v", typ, err)
+	}
+	if f["type"] != typ {
+		c.t.Fatalf("got %v, want type %q", f, typ)
+	}
+	return f
+}
+
+func (c *client) expectClose(code websocket.StatusCode) string {
+	c.t.Helper()
+	for {
+		f, err := c.read()
+		if err == nil {
+			if f["type"] == "destroyed" {
+				continue
+			}
+			c.t.Fatalf("got frame %v, want close %d", f, code)
+		}
+		var ce websocket.CloseError
+		if !errors.As(err, &ce) || ce.Code != code {
+			c.t.Fatalf("got %v, want close %d", err, code)
+		}
+		return ce.Reason
+	}
+}
+
+func (c *client) silent() {
+	c.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	var f map[string]any
+	if err := wsjson.Read(ctx, c.conn, &f); err == nil {
+		c.t.Fatalf("unexpected frame %v", f)
+	}
+}
+
+// enter runs the handshake: hello → salt, auth → key, join → welcome.
+func enter(t *testing.T, srv *httptest.Server, room string, join map[string]any) (*client, map[string]any) {
+	t.Helper()
+	c := dial(t, srv)
+	c.send(map[string]any{"type": "hello", "roomId": room})
+	if s := c.expect("salt"); s["salt"] != "c2FsdA==" {
+		t.Fatalf("salt frame %v", s)
+	}
+	c.send(map[string]any{"type": "auth", "joinToken": tJoin})
+	if k := c.expect("key"); k["wrappedKey"] != "d3JhcHBlZA==" {
+		t.Fatalf("key frame %v", k)
+	}
+	join["type"] = "join"
+	c.send(join)
+	return c, c.expect("welcome")
+}
+
+func asAdmin(name string) map[string]any {
+	return map[string]any{"encName": "enc-" + name, "nameHMAC": "mac-" + name, "adminKey": tAdmin}
+}
+
+func asMember(name string) map[string]any {
+	return map[string]any{"encName": "enc-" + name, "nameHMAC": "mac-" + name}
+}
+
+func TestChatCreateRejectsUnknownLifetime(t *testing.T) {
+	srv := chatServer(t, chat.Config{})
+	body := `{"salt":"s","wrappedKey":"w","joinToken":"j","adminKey":"a","lifetime":"2h"}`
+	resp, err := http.Post(srv.URL+"/api/chat", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestChatAdminKeyGrantsAdminOnFreshConnection(t *testing.T) {
+	srv := chatServer(t, chat.Config{})
+	room := createRoom(t, srv, "1h")
+
+	_, w := enter(t, srv, room, asAdmin("ann"))
+	if w["isAdmin"] != true || w["sessionToken"] == "" || w["seat"] == "" {
+		t.Fatalf("welcome %v", w)
+	}
+}
+
+func TestChatWrongAdminKeyRejectedAndRateLimited(t *testing.T) {
+	srv := chatServer(t, chat.Config{})
+	room := createRoom(t, srv, "1h")
+	c := dial(t, srv)
+	c.send(map[string]any{"type": "hello", "roomId": room})
+	c.expect("salt")
+	c.send(map[string]any{"type": "auth", "joinToken": tJoin})
+	c.expect("key")
+
+	bad := asAdmin("ann")
+	bad["type"] = "join"
+	bad["adminKey"] = "ADM-0000-0000-0000-0000-0000"
+	for i := 0; i < 5; i++ {
+		c.send(bad)
+		if e := c.expect("error"); e["code"] != "bad_admin_key" {
+			t.Fatalf("attempt %d: %v", i, e)
+		}
+	}
+	c.send(bad)
+	c.expectClose(StatusRateLimited)
+
+	// The limit is per room, so a new connection can't reset it, even with the right key.
+	c2 := dial(t, srv)
+	c2.send(map[string]any{"type": "hello", "roomId": room})
+	c2.expect("salt")
+	c2.send(map[string]any{"type": "auth", "joinToken": tJoin})
+	c2.expect("key")
+	good := asAdmin("ann")
+	good["type"] = "join"
+	c2.send(good)
+	c2.expectClose(StatusRateLimited)
+}
+
+func TestChatWrongTokenLooksLikeUnknownRoom(t *testing.T) {
+	srv := chatServer(t, chat.Config{})
+	room := createRoom(t, srv, "1h")
+
+	unknown := dial(t, srv)
+	unknown.send(map[string]any{"type": "hello", "roomId": "NOSUCHROOM"})
+	r1 := unknown.expectClose(StatusNotFound)
+
+	wrong := dial(t, srv)
+	wrong.send(map[string]any{"type": "hello", "roomId": room})
+	wrong.expect("salt")
+	wrong.send(map[string]any{"type": "auth", "joinToken": "guess"})
+	r2 := wrong.expectClose(StatusNotFound)
+
+	if r1 != r2 {
+		t.Fatalf("close reasons differ: %q vs %q", r1, r2)
+	}
+}
+
+func TestChatMessageRelayedToRoomOnlyWithSenderSeat(t *testing.T) {
+	srv := chatServer(t, chat.Config{})
+	room := createRoom(t, srv, "1h")
+	other := createRoom(t, srv, "1h")
+
+	admin, _ := enter(t, srv, room, asAdmin("ann"))
+	sam, sw := enter(t, srv, room, asMember("sam"))
+	admin.expect("joined")
+	outsider, _ := enter(t, srv, other, asAdmin("olga"))
+
+	sam.send(map[string]any{"type": "msg", "data": "ciphertext", "seat": "forged"})
+
+	m := admin.expect("msg")
+	if m["data"] != "ciphertext" || m["seat"] != sw["seat"] {
+		t.Fatalf("got %v, want data from seat %v", m, sw["seat"])
+	}
+	sam.silent()
+	outsider.silent()
+}
+
+func TestChatJoinedSentToOthersNotJoiner(t *testing.T) {
+	srv := chatServer(t, chat.Config{})
+	room := createRoom(t, srv, "1h")
+	admin, _ := enter(t, srv, room, asAdmin("ann"))
+
+	sam, w := enter(t, srv, room, asMember("sam"))
+	if members, _ := w["members"].([]any); len(members) != 2 {
+		t.Fatalf("welcome members %v, want 2", w["members"])
+	}
+
+	j := admin.expect("joined")
+	if j["seat"] != w["seat"] || j["encName"] != "enc-sam" {
+		t.Fatalf("joined %v", j)
+	}
+	sam.silent()
+}
+
+func TestChatDuplicateNameCanRetry(t *testing.T) {
+	srv := chatServer(t, chat.Config{})
+	room := createRoom(t, srv, "1h")
+	enter(t, srv, room, asAdmin("ann"))
+
+	c := dial(t, srv)
+	c.send(map[string]any{"type": "hello", "roomId": room})
+	c.expect("salt")
+	c.send(map[string]any{"type": "auth", "joinToken": tJoin})
+	c.expect("key")
+	dup := asMember("ann")
+	dup["type"] = "join"
+	c.send(dup)
+	if e := c.expect("error"); e["code"] != "name_taken" {
+		t.Fatalf("got %v", e)
+	}
+	ok := asMember("bob")
+	ok["type"] = "join"
+	c.send(ok)
+	c.expect("welcome")
+}
+
+func TestChatOversizedMessageRejected(t *testing.T) {
+	srv := chatServer(t, chat.Config{})
+	room := createRoom(t, srv, "1h")
+	admin, _ := enter(t, srv, room, asAdmin("ann"))
+	sam, _ := enter(t, srv, room, asMember("sam"))
+	admin.expect("joined")
+
+	sam.send(map[string]any{"type": "msg", "data": strings.Repeat("A", maxMessageBytes+1)})
+	if e := sam.expect("error"); e["code"] != "too_long" {
+		t.Fatalf("got %v", e)
+	}
+	admin.silent()
+}
+
+func TestChatExpiryClosesAllSockets(t *testing.T) {
+	srv := chatServer(t, chat.Config{IdleTimeout: 100 * time.Millisecond})
+	room := createRoom(t, srv, "1h")
+	admin, _ := enter(t, srv, room, asAdmin("ann"))
+	sam, _ := enter(t, srv, room, asMember("sam"))
+	admin.expect("joined")
+
+	if d := sam.expect("destroyed"); d["reason"] != "idle" {
+		t.Fatalf("got %v", d)
+	}
+	sam.expectClose(StatusRoomDestroyed)
+	admin.expectClose(StatusRoomDestroyed)
+}
+
+func TestChatAdminLeaveDestroysRoom(t *testing.T) {
+	srv := chatServer(t, chat.Config{})
+	room := createRoom(t, srv, "1h")
+	admin, _ := enter(t, srv, room, asAdmin("ann"))
+	sam, _ := enter(t, srv, room, asMember("sam"))
+	admin.expect("joined")
+
+	admin.send(map[string]any{"type": "leave"})
+	if d := sam.expect("destroyed"); d["reason"] != "deleted" {
+		t.Fatalf("got %v", d)
+	}
+	sam.expectClose(StatusRoomDestroyed)
+}
+
+func TestChatMemberLeaveNotifiesOthers(t *testing.T) {
+	srv := chatServer(t, chat.Config{})
+	room := createRoom(t, srv, "1h")
+	admin, _ := enter(t, srv, room, asAdmin("ann"))
+	sam, w := enter(t, srv, room, asMember("sam"))
+	admin.expect("joined")
+
+	sam.send(map[string]any{"type": "leave"})
+	if l := admin.expect("left"); l["seat"] != w["seat"] {
+		t.Fatalf("got %v", l)
+	}
+	sam.expectClose(StatusLeft)
+}

@@ -1,0 +1,275 @@
+package handlers
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+	"github.com/gin-gonic/gin"
+
+	"secrets-share/internal/chat"
+)
+
+// Close codes the browser uses to tell the user what happened.
+const (
+	StatusRoomDestroyed websocket.StatusCode = 4000 // followed a "destroyed" frame with the reason
+	StatusLeft          websocket.StatusCode = 4001 // left, removed, or replaced by a newer connection
+	StatusBadRequest    websocket.StatusCode = 4400
+	StatusNotFound      websocket.StatusCode = 4404 // unknown room or wrong password: deliberately the same
+	StatusRoomFull      websocket.StatusCode = 4409
+	StatusRateLimited   websocket.StatusCode = 4429
+)
+
+const (
+	// 4,000 chars of UTF-8 (up to 16 KB) as JSON, AES-GCM and base64 stays under this.
+	maxMessageBytes  = 24 << 10
+	maxFrameBytes    = 32 << 10
+	maxFieldBytes    = 1 << 10 // salt, keys, tokens, encrypted names
+	handshakeTimeout = 30 * time.Second
+	pingInterval     = 30 * time.Second
+	writeTimeout     = 10 * time.Second
+)
+
+var chatLifetimes = map[string]time.Duration{
+	"1h":  time.Hour,
+	"6h":  6 * time.Hour,
+	"12h": 12 * time.Hour,
+	"24h": 24 * time.Hour,
+}
+
+type ChatHandler struct {
+	hub *chat.Hub
+}
+
+func NewChatHandler(hub *chat.Hub) *ChatHandler {
+	return &ChatHandler{hub: hub}
+}
+
+type createRoomRequest struct {
+	Salt       string `json:"salt" binding:"required,max=1024"`
+	WrappedKey string `json:"wrappedKey" binding:"required,max=1024"`
+	JoinToken  string `json:"joinToken" binding:"required,max=1024"`
+	AdminKey   string `json:"adminKey" binding:"required,max=1024"`
+	Lifetime   string `json:"lifetime"`
+}
+
+func (h *ChatHandler) CreateRoom(c *gin.Context) {
+	var req createRoomRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request format"})
+		return
+	}
+	if req.Lifetime == "" {
+		req.Lifetime = "12h"
+	}
+	lifetime, ok := chatLifetimes[req.Lifetime]
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid lifetime"})
+		return
+	}
+	id, err := h.hub.Create(req.Salt, req.WrappedKey, req.JoinToken, req.AdminKey, lifetime)
+	if errors.Is(err, chat.ErrTooManyRooms) {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Too many chat rooms right now, try again later"})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create room"})
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{"roomId": id})
+}
+
+// frame is every client→server message and the handshake replies.
+type frame struct {
+	Type         string        `json:"type"`
+	RoomID       string        `json:"roomId,omitempty"`
+	Salt         string        `json:"salt,omitempty"`
+	JoinToken    string        `json:"joinToken,omitempty"`
+	WrappedKey   string        `json:"wrappedKey,omitempty"`
+	EncName      string        `json:"encName,omitempty"`
+	NameHMAC     string        `json:"nameHMAC,omitempty"`
+	SessionToken string        `json:"sessionToken,omitempty"`
+	AdminKey     string        `json:"adminKey,omitempty"`
+	Data         string        `json:"data,omitempty"`
+	Seat         string        `json:"seat,omitempty"`
+	IsAdmin      bool          `json:"isAdmin,omitempty"`
+	Members      []chat.Member `json:"members,omitempty"`
+	Code         string        `json:"code,omitempty"`
+}
+
+func (f frame) tooBig() bool {
+	for _, s := range []string{f.RoomID, f.JoinToken, f.EncName, f.NameHMAC, f.SessionToken, f.AdminKey} {
+		if len(s) > maxFieldBytes {
+			return true
+		}
+	}
+	return false
+}
+
+// Socket runs one chat connection. The room ID travels inside the socket, never
+// in the URL, so it can't end up in access logs.
+//
+//	hello{roomId} → salt;  auth{joinToken} → key{wrappedKey};  join{...} → welcome | error
+//	then: msg{data} relayed to others; leave; server pushes joined/left/msg/destroyed
+func (h *ChatHandler) Socket(c *gin.Context) {
+	conn, err := websocket.Accept(c.Writer, c.Request, nil)
+	if err != nil {
+		return // Accept already wrote the HTTP error
+	}
+	defer conn.CloseNow()
+	conn.SetReadLimit(maxFrameBytes)
+
+	sess, roomID, code := h.handshake(c.Request.Context(), conn)
+	if sess == nil {
+		conn.Close(code, closeReason(code))
+		return
+	}
+	defer h.hub.Disconnect(roomID, sess.SeatID, sess.Out)
+
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	defer cancel()
+	go h.readLoop(ctx, cancel, conn, roomID, sess)
+
+	ping := time.NewTicker(pingInterval)
+	defer ping.Stop()
+	for {
+		select {
+		case e, ok := <-sess.Out:
+			if !ok {
+				conn.Close(StatusLeft, closeReason(StatusLeft))
+				return
+			}
+			if write(ctx, conn, e) != nil {
+				return
+			}
+			if e.Type == "destroyed" {
+				conn.Close(StatusRoomDestroyed, string(e.Reason))
+				return
+			}
+		case <-ping.C:
+			pctx, pcancel := context.WithTimeout(ctx, writeTimeout)
+			err := conn.Ping(pctx)
+			pcancel()
+			if err != nil {
+				return
+			}
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (h *ChatHandler) handshake(parent context.Context, conn *websocket.Conn) (*chat.Session, string, websocket.StatusCode) {
+	ctx, cancel := context.WithTimeout(parent, handshakeTimeout)
+	defer cancel()
+
+	var f frame
+	if wsjson.Read(ctx, conn, &f) != nil || f.Type != "hello" || f.tooBig() {
+		return nil, "", StatusBadRequest
+	}
+	roomID := f.RoomID
+	salt, err := h.hub.Salt(roomID)
+	if err != nil {
+		return nil, "", StatusNotFound
+	}
+	if write(ctx, conn, frame{Type: "salt", Salt: salt}) != nil {
+		return nil, "", StatusBadRequest
+	}
+
+	if wsjson.Read(ctx, conn, &f) != nil || f.Type != "auth" || f.tooBig() {
+		return nil, "", StatusBadRequest
+	}
+	joinToken := f.JoinToken
+	wrapped, err := h.hub.Unlock(roomID, joinToken)
+	if err != nil {
+		return nil, "", StatusNotFound
+	}
+	if write(ctx, conn, frame{Type: "key", WrappedKey: wrapped}) != nil {
+		return nil, "", StatusBadRequest
+	}
+
+	// Name taken and wrong admin key can be retried on the same socket.
+	for {
+		f = frame{}
+		if wsjson.Read(ctx, conn, &f) != nil || f.Type != "join" || f.tooBig() {
+			return nil, "", StatusBadRequest
+		}
+		sess, err := h.hub.Join(chat.JoinRequest{
+			RoomID: roomID, JoinToken: joinToken, EncName: f.EncName, NameHMAC: f.NameHMAC,
+			SessionToken: f.SessionToken, AdminKey: f.AdminKey,
+		})
+		switch {
+		case err == nil:
+			welcome := frame{Type: "welcome", Seat: sess.SeatID, SessionToken: sess.SessionToken, IsAdmin: sess.IsAdmin, Members: sess.Members}
+			if write(ctx, conn, welcome) != nil {
+				h.hub.Disconnect(roomID, sess.SeatID, sess.Out)
+				return nil, "", StatusBadRequest
+			}
+			return sess, roomID, 0
+		case errors.Is(err, chat.ErrNameTaken):
+			err = write(ctx, conn, frame{Type: "error", Code: "name_taken"})
+		case errors.Is(err, chat.ErrBadAdminKey):
+			err = write(ctx, conn, frame{Type: "error", Code: "bad_admin_key"})
+		case errors.Is(err, chat.ErrRoomFull):
+			return nil, "", StatusRoomFull
+		case errors.Is(err, chat.ErrRateLimited):
+			return nil, "", StatusRateLimited
+		default:
+			return nil, "", StatusNotFound
+		}
+		if err != nil {
+			return nil, "", StatusBadRequest
+		}
+	}
+}
+
+func (h *ChatHandler) readLoop(ctx context.Context, done context.CancelFunc, conn *websocket.Conn, roomID string, sess *chat.Session) {
+	defer done()
+	for {
+		var f frame
+		if wsjson.Read(ctx, conn, &f) != nil {
+			return
+		}
+		switch f.Type {
+		case "msg":
+			if len(f.Data) > maxMessageBytes {
+				if write(ctx, conn, frame{Type: "error", Code: "too_long"}) != nil {
+					return
+				}
+				continue
+			}
+			// The seat comes from the session, never from the frame, so senders can't be forged.
+			if h.hub.Message(roomID, sess.SeatID, f.Data) != nil {
+				return
+			}
+		case "leave":
+			// The hub closes sess.Out (or destroys the room); the write loop sends the close frame.
+			h.hub.Leave(roomID, sess.SeatID)
+			return
+		}
+	}
+}
+
+func write(ctx context.Context, conn *websocket.Conn, v any) error {
+	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
+	defer cancel()
+	return wsjson.Write(ctx, conn, v)
+}
+
+func closeReason(code websocket.StatusCode) string {
+	switch code {
+	case StatusLeft:
+		return "left"
+	case StatusNotFound:
+		return "not found"
+	case StatusRoomFull:
+		return "room full"
+	case StatusRateLimited:
+		return "too many attempts"
+	default:
+		return "bad request"
+	}
+}

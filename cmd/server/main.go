@@ -15,6 +15,7 @@ import (
 
 	"secrets-share/internal/api/handlers"
 	"secrets-share/internal/captcha"
+	"secrets-share/internal/chat"
 	"secrets-share/internal/config"
 	"secrets-share/internal/encryption"
 	"secrets-share/internal/logger"
@@ -160,6 +161,13 @@ func main() {
 	// Initialize secret handler
 	secretHandler := handlers.NewSecretAPIHandler(fileStore, redisStore, encryptor, turnstileClient, cfg)
 
+	// Chat rooms live only in memory: a restart wipes them all, which is fine for temporary rooms.
+	chatHandler := handlers.NewChatHandler(chat.NewHub(chat.Config{
+		IdleTimeout: 30 * time.Minute,
+		SeatHold:    2 * time.Minute,
+		MaxRooms:    1000,
+	}))
+
 	// Log startup information
 	envVars := map[string]string{
 		"SERVER_ENCRYPTION_KEY": os.Getenv("SERVER_ENCRYPTION_KEY"),
@@ -254,6 +262,12 @@ func main() {
 			secrets.POST("", secretHandler.CreateSecret)
 			secrets.POST("/name/:name", secretHandler.GetSecretByName)
 			secrets.POST("/:id", secretHandler.GetSecret)
+		}
+
+		chatRoutes := api.Group("/chat")
+		{
+			chatRoutes.POST("", chatHandler.CreateRoom)
+			chatRoutes.GET("/ws", chatHandler.Socket)
 		}
 	}
 
