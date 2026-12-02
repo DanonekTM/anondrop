@@ -34,6 +34,7 @@ import {
 import {
   clearRoom,
   deleteTranscript,
+  evacuateStorage,
   loadAdminKey,
   loadSessionToken,
   loadTranscript,
@@ -375,22 +376,48 @@ export function ChatRoom({ roomId }: { roomId: string }) {
     end(wasAdmin ? "You deleted the room. Everything in it is gone." : "You left the room.");
   };
 
+  // Panic exit: one click, no confirm. Leave (admin: deletes the room), wipe, go.
+  const evacuate = () => {
+    clientRef.current?.leave();
+    clientRef.current = undefined;
+    evacuateStorage();
+    // replace, not assign: the chat page drops out of this tab's Back history
+    window.location.replace("https://www.google.com");
+  };
+
+  const evacuateBar = (
+    <div className="flex items-center justify-end mb-3">
+      <Button type="button" variant="destructive" size="sm" onClick={evacuate}>
+        Evacuate
+      </Button>
+      <InfoTip
+        label="What Evacuate does"
+        content={`Leaves instantly and wipes everything this chat stored in this browser, then sends you to Google. It can't erase your browser history, clipboard, screenshots or what others saw.${me?.isAdmin ? " As admin, this deletes the room for everyone." : ""}`}
+      />
+    </div>
+  );
+
   if (phase.kind === "ended") {
     return (
-      <Card className="p-8 shadow-lg border-2 text-center space-y-4">
+      <>
+        {evacuateBar}
+        <Card className="p-8 shadow-lg border-2 text-center space-y-4">
         <h1 className="text-xl font-semibold">Chat ended</h1>
         <p className="text-muted-foreground">{phase.text}</p>
         <Button asChild variant="outline">
           <Link href="/">Back to AnonDrop</Link>
         </Button>
-      </Card>
+        </Card>
+      </>
     );
   }
 
   if (phase.kind !== "chat") {
     const connecting = phase.kind === "connecting";
     return (
-      <Card className="p-8 shadow-lg border-2">
+      <>
+        {evacuateBar}
+        <Card className="p-8 shadow-lg border-2">
         <form onSubmit={submitJoin} className="space-y-6">
           <div>
             <h1 className="text-xl font-semibold">Join private chat</h1>
@@ -471,14 +498,17 @@ export function ChatRoom({ roomId }: { roomId: string }) {
             {connecting ? "Joining..." : "Join"}
           </Button>
         </form>
-      </Card>
+        </Card>
+      </>
     );
   }
 
   const admin = members.find((m) => m.isAdmin);
 
   return (
-    <Card className="shadow-lg border-2 flex flex-col h-[calc(100dvh-4rem)] md:h-[calc(100dvh-6rem)]">
+    <>
+      {evacuateBar}
+      <Card className="shadow-lg border-2 flex flex-col h-[calc(100dvh-7rem)] md:h-[calc(100dvh-9rem)]">
       <div className="p-4 border-b space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center text-sm text-muted-foreground">
@@ -677,6 +707,7 @@ export function ChatRoom({ roomId }: { roomId: string }) {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </Card>
+      </Card>
+    </>
   );
 }

@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from "@jest/globals";
 import {
   clearRoom,
   deleteTranscript,
+  evacuateStorage,
   loadAdminKey,
   loadSessionToken,
   loadTranscript,
@@ -105,5 +106,37 @@ describe("chat-storage: saved chat for reloads", () => {
     expect(await loadTranscript("ROOM1", k)).toBeUndefined();
     expect(loadSessionToken("ROOM2")).toBe("other");
     expect(sessionStorage.getItem("unrelated")).toBe("x");
+  });
+});
+
+describe("evacuateStorage", () => {
+  it("empties sessionStorage, localStorage, cookies and the in-memory handoff", () => {
+    const local = new MemoryStorage();
+    const cookies = new Set(["theme=dark", "other=1"]);
+    const doc = {
+      get cookie() {
+        return [...cookies].join("; ");
+      },
+      set cookie(v: string) {
+        const [pair, ...attrs] = v.split(";");
+        const name = pair.split("=")[0].trim();
+        if (attrs.some((a) => a.trim().toLowerCase().startsWith("expires=thu, 01 jan 1970"))) {
+          for (const c of cookies) if (c.startsWith(name + "=")) cookies.delete(c);
+        }
+      },
+    };
+    (globalThis as { localStorage?: unknown }).localStorage = local;
+    (globalThis as { document?: unknown }).document = doc;
+    saveSessionToken("ROOM1", "tok");
+    sessionStorage.setItem("anything", "x");
+    local.setItem("theme", "dark");
+    setHandoff({ roomId: "ROOM1", password: "pw-0123456789", name: "Ann" });
+
+    evacuateStorage();
+
+    expect(sessionStorage.length).toBe(0);
+    expect(local.length).toBe(0);
+    expect(cookies.size).toBe(0);
+    expect(takeHandoff("ROOM1")).toBeUndefined();
   });
 });

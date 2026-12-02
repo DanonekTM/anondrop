@@ -82,3 +82,24 @@ export function clearRoom(roomId: string) {
   const keys = Array.from({ length: sessionStorage.length }, (_, i) => sessionStorage.key(i));
   for (const key of keys) if (key?.startsWith(prefix)) sessionStorage.removeItem(key);
 }
+
+// Evacuate: wipe everything this site stored in the browser, not only chat keys,
+// so it looks like the user was never here. Cloudflare's Turnstile cookies live
+// on Cloudflare's domain and can't be reached from this page.
+export function evacuateStorage() {
+  handoff = undefined;
+  for (const store of [globalThis.sessionStorage, globalThis.localStorage]) {
+    try {
+      store?.clear();
+    } catch {
+      // storage can be blocked; nothing to wipe then
+    }
+  }
+  for (const cookie of document.cookie.split(";")) {
+    const name = cookie.split("=")[0].trim();
+    if (!name) continue;
+    for (const path of ["/", globalThis.location?.pathname ?? "/"]) {
+      document.cookie = `${name}=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=${path}`;
+    }
+  }
+}
