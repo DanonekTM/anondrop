@@ -472,3 +472,31 @@ func TestChatChangePassword(t *testing.T) {
 		t.Fatalf("got %v", m)
 	}
 }
+
+func TestChatKickedClientNeverGetsNewKey(t *testing.T) {
+	srv := chatServer(t, chat.Config{})
+	room := createRoom(t, srv, "1h")
+	admin, _ := enter(t, srv, room, asAdmin("ann"))
+	sam, sw := enter(t, srv, room, asMember("sam"))
+	admin.expect("joined")
+	bob, _ := enter(t, srv, room, asMember("bob"))
+	admin.expect("joined")
+	sam.expect("joined")
+
+	admin.send(map[string]any{
+		"type": "kick", "seat": sw["seat"], "data": "k2-under-k",
+		"salt": "bmV3c2FsdA==", "wrappedKey": "bmV3d3JhcA==", "joinToken": "new-token",
+	})
+
+	sam.expect("removed")
+	sam.expectClose(StatusLeft)
+	for _, c := range []*client{admin, bob} {
+		if k := c.expect("kicked"); k["seat"] != sw["seat"] || k["data"] != "k2-under-k" {
+			t.Fatalf("got %v", k)
+		}
+	}
+
+	bob.send(map[string]any{"type": "rename", "encName": "enc2-bob", "nameHMAC": "mac2-bob"})
+	bob.send(map[string]any{"type": "msg", "data": "after kick"})
+	admin.expect("msg")
+}

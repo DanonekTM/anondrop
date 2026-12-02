@@ -33,6 +33,7 @@ var (
 	ErrRateLimited  = errors.New("too many attempts")
 	ErrNameRequired = errors.New("name required") // a new seat needs a name; a held seat doesn't
 	ErrNotAdmin     = errors.New("admin only")
+	ErrBadTarget    = errors.New("can't kick that seat")
 )
 
 type Reason string
@@ -51,7 +52,7 @@ type Config struct {
 
 // Event is pushed to a connected seat. Data is an opaque ciphertext.
 type Event struct {
-	Type    string `json:"type"` // joined, left, msg, cleared, password_changed, destroyed
+	Type    string `json:"type"` // joined, left, msg, cleared, password_changed, kicked, removed, destroyed
 	Seat    string `json:"seat,omitempty"`
 	EncName string `json:"encName,omitempty"`
 	Data    string `json:"data,omitempty"`
@@ -183,6 +184,7 @@ func (h *Hub) Join(req JoinRequest) (*Session, error) {
 		sh := hash(req.SessionToken)
 		for _, s := range r.seats {
 			if hashEq(s.sessionHash, sh) {
+				h.refreshName(r, s, req.EncName, req.NameHMAC)
 				return h.connect(r, s, req.SessionToken), nil
 			}
 		}
@@ -202,6 +204,7 @@ func (h *Hub) Join(req JoinRequest) (*Session, error) {
 		// New device or tab: the admin key takes over the existing admin seat.
 		for _, s := range r.seats {
 			if s.isAdmin {
+				h.refreshName(r, s, req.EncName, req.NameHMAC)
 				return h.connect(r, s, rand.Text()), nil
 			}
 		}
@@ -213,15 +216,30 @@ func (h *Hub) Join(req JoinRequest) (*Session, error) {
 	if len(r.seats) >= MaxMembers {
 		return nil, ErrRoomFull
 	}
-	for _, s := range r.seats {
-		if s.nameHMAC == req.NameHMAC {
-			return nil, ErrNameTaken
-		}
+	if nameTaken(r, nil, req.NameHMAC) {
+		return nil, ErrNameTaken
 	}
 	s := &seat{id: rand.Text(), encName: req.EncName, nameHMAC: req.NameHMAC, isAdmin: req.AdminKey != ""}
 	r.seats[s.id] = s
 	h.broadcast(r, s.id, Event{Type: "joined", Seat: s.id, EncName: s.encName})
 	return h.connect(r, s, rand.Text()), nil
+}
+
+func nameTaken(r *room, self *seat, nameHMAC string) bool {
+	for _, s := range r.seats {
+		if s != self && s.nameHMAC == nameHMAC {
+			return true
+		}
+	}
+	return false
+}
+
+// refreshName lets a returning seat re-send its name, e.g. under a key that
+// rotated while it was away. Ignored if missing or clashing with another seat.
+func (h *Hub) refreshName(r *room, s *seat, encName, nameHMAC string) {
+	if encName != "" && nameHMAC != "" && !nameTaken(r, s, nameHMAC) {
+		s.encName, s.nameHMAC = encName, nameHMAC
+	}
 }
 
 // connect binds a fresh connection to the seat, closing any older one.
@@ -283,6 +301,66 @@ func (h *Hub) Clear(roomID, seatID string) error {
 	return nil
 }
 
+// PasswordChange is what the admin's browser sends for a new password: the server
+// never sees the password, only the new salt, wrap(K) and join token.
+type PasswordChange struct {
+	Salt, WrappedKey, JoinToken string
+}
+
+func (r *room) setPassword(p PasswordChange) {
+	r.salt, r.wrappedKey, r.joinHash = p.Salt, p.WrappedKey, hash(p.JoinToken)
+}
+
+// Kick removes a member and rotates the room key in one step. The kicked seat is
+// closed before the new key (wrapped under the old one) goes to everyone left,
+// so the kicked person never receives it. Their session token dies with the seat.
+func (h *Hub) Kick(roomID, adminSeat, target string, p PasswordChange, rekey string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r, err := h.admin(roomID, adminSeat)
+	if err != nil {
+		return err
+	}
+	t := r.seats[target]
+	if t == nil || t.isAdmin {
+		return ErrBadTarget
+	}
+	if t.out != nil {
+		select {
+		case t.out <- Event{Type: "removed"}:
+		default:
+		}
+		close(t.out)
+		t.out = nil
+	}
+	if t.hold != nil {
+		t.hold.Stop()
+	}
+	delete(r.seats, target)
+	r.setPassword(p)
+	h.broadcast(r, "", Event{Type: "kicked", Seat: target, Data: rekey})
+	return nil
+}
+
+// Rename stores a member's name re-encrypted under a new key after a kick.
+func (h *Hub) Rename(roomID, seatID, encName, nameHMAC string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r := h.rooms[roomID]
+	if r == nil || r.seats[seatID] == nil {
+		return ErrNotFound
+	}
+	if encName == "" || nameHMAC == "" {
+		return ErrNameRequired
+	}
+	s := r.seats[seatID]
+	if nameTaken(r, s, nameHMAC) {
+		return ErrNameTaken
+	}
+	s.encName, s.nameHMAC = encName, nameHMAC
+	return nil
+}
+
 // ChangePassword swaps in a new salt, wrap(K) and join token hash from the admin.
 // Connected members keep going; new joins and reconnects need the new password.
 func (h *Hub) ChangePassword(roomID, seatID, salt, wrappedKey, joinToken string) error {
@@ -292,7 +370,7 @@ func (h *Hub) ChangePassword(roomID, seatID, salt, wrappedKey, joinToken string)
 	if err != nil {
 		return err
 	}
-	r.salt, r.wrappedKey, r.joinHash = salt, wrappedKey, hash(joinToken)
+	r.setPassword(PasswordChange{salt, wrappedKey, joinToken})
 	h.broadcast(r, "", Event{Type: "password_changed"})
 	return nil
 }

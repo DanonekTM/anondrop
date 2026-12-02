@@ -1,5 +1,6 @@
 import {
   deriveFromPassword,
+  generateRoomKey,
   generateSalt,
   nameFingerprint,
   open,
@@ -35,7 +36,15 @@ export interface Welcome {
   members: Member[];
 }
 
-export type EndReason = "idle" | "lifetime" | "deleted" | "left" | "not_found" | "password_changed" | "network";
+export type EndReason =
+  | "idle"
+  | "lifetime"
+  | "deleted"
+  | "left"
+  | "kicked"
+  | "not_found"
+  | "password_changed"
+  | "network";
 
 export type ChatEvent =
   | { type: "joined"; member: Member }
@@ -43,6 +52,7 @@ export type ChatEvent =
   | { type: "msg"; seat: string; text: string; ts: number }
   | { type: "cleared" }
   | { type: "password_changed" }
+  | { type: "kicked"; seat: string }
   | { type: "error"; code: string }
   | { type: "status"; status: "reconnecting" | "online" }
   | { type: "resumed"; welcome: Welcome }
@@ -143,6 +153,7 @@ class Link {
 
 export class ChatClient {
   key?: RoomKey;
+  private oldKey?: RoomKey; // the key before the last kick, for messages already in flight
   private link?: Link;
   private pending?: Link; // handshake in progress, so close() can abort it
   private joinToken?: string;
@@ -236,8 +247,18 @@ export class ChatClient {
     return { seat: w.seat, isAdmin: w.isAdmin, sessionToken: w.sessionToken, members };
   }
 
+  // Opens with the current key, falling back to the one before the last kick.
+  private async openAny<T>(sealed: string): Promise<T> {
+    try {
+      return await open<T>(this.key!, sealed);
+    } catch (e) {
+      if (!this.oldKey) throw e;
+      return open<T>(this.oldKey, sealed);
+    }
+  }
+
   private async member(seat: string, encName: string, isAdmin: boolean): Promise<Member> {
-    const name = await open<string>(this.key!, encName).catch(() => "Unknown");
+    const name = await this.openAny<string>(encName).catch(() => "Unknown");
     return { seat, name, isAdmin };
   }
 
@@ -251,7 +272,7 @@ export class ChatClient {
         break;
       case "msg":
         try {
-          const m = await open<{ text: string; ts: number }>(this.key!, f.data as string);
+          const m = await this.openAny<{ text: string; ts: number }>(f.data as string);
           this.emit({ type: "msg", seat: f.seat as string, text: m.text, ts: m.ts });
         } catch {
           // not decryptable under our key: drop it
@@ -262,6 +283,13 @@ export class ChatClient {
         break;
       case "password_changed":
         this.emit({ type: "password_changed" });
+        break;
+      case "kicked":
+        await this.adoptRekey(f.data as string);
+        this.emit({ type: "kicked", seat: f.seat as string });
+        break;
+      case "removed":
+        this.endReason = "kicked";
         break;
       case "destroyed":
         this.endReason = f.reason as EndReason;
@@ -277,7 +305,7 @@ export class ChatClient {
     this.link = undefined;
     if (this.stopped) return;
     if (code === 4000) this.emit({ type: "ended", reason: this.endReason ?? "deleted" });
-    else if (code === 4001) this.emit({ type: "ended", reason: "left" });
+    else if (code === 4001) this.emit({ type: "ended", reason: this.endReason === "kicked" ? "kicked" : "left" });
     else if (code === 4404) this.emit({ type: "ended", reason: "not_found" });
     else void this.reconnect();
   }
@@ -317,6 +345,49 @@ export class ChatClient {
     this.link.send({ type: "password", salt, wrappedKey, joinToken: d.joinToken });
     this.derived = { password, salt, ...d };
     this.joinToken = d.joinToken; // so the admin's own reconnects keep working
+  }
+
+  // Admin only: removes a member and rotates to a new key K2 under a new password.
+  // K2 goes to the others locked under the current K; the server drops the
+  // kicked seat before passing it on.
+  async kick(seat: string, password: string) {
+    if (!this.link || !this.key) throw new Error("not connected");
+    const k2 = await generateRoomKey();
+    const salt = generateSalt();
+    const d = await deriveFromPassword(password, salt);
+    this.link.send({
+      type: "kick",
+      seat,
+      data: await wrapRoomKey(k2, this.key.aes),
+      salt,
+      wrappedKey: await wrapRoomKey(k2, d.wrapKey),
+      joinToken: d.joinToken,
+    });
+    this.oldKey = this.key;
+    this.key = k2;
+    this.derived = { password, salt, ...d };
+    this.joinToken = d.joinToken;
+    await this.sendName(k2);
+  }
+
+  // Re-send our name under a new key so people who join later can read it.
+  private async sendName(k: RoomKey) {
+    if (this.name) {
+      this.link?.send({ type: "rename", encName: await seal(k, this.name), nameHMAC: await nameFingerprint(k, this.name) });
+    }
+  }
+
+  // Members: switch to the K2 the admin sent after a kick, and re-send our name under it.
+  private async adoptRekey(wrapped: string) {
+    let k2: RoomKey;
+    try {
+      k2 = await unwrapRoomKey(wrapped, this.key!.aes);
+    } catch {
+      return; // the admin already switched when it sent the kick
+    }
+    this.oldKey = this.key;
+    this.key = k2;
+    await this.sendName(k2);
   }
 
   // Admin only: tells everyone else to drop their messages.

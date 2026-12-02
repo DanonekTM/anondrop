@@ -125,7 +125,7 @@ type frame struct {
 }
 
 func (f frame) tooBig() bool {
-	for _, s := range []string{f.RoomID, f.Salt, f.WrappedKey, f.JoinToken, f.EncName, f.NameHMAC, f.SessionToken, f.AdminKey} {
+	for _, s := range []string{f.RoomID, f.Salt, f.WrappedKey, f.JoinToken, f.EncName, f.NameHMAC, f.SessionToken, f.AdminKey, f.Seat} {
 		if len(s) > maxFieldBytes {
 			return true
 		}
@@ -137,8 +137,9 @@ func (f frame) tooBig() bool {
 // in the URL, so it can't end up in access logs.
 //
 //	hello{roomId} → salt;  auth{joinToken} → key{wrappedKey};  join{...} → welcome | error
-//	then: msg{data} relayed to others; clear, password{salt,wrappedKey,joinToken} (admin); leave
-//	server pushes joined/left/msg/cleared/password_changed/destroyed
+//	then: msg{data} relayed to others; rename{encName,nameHMAC}; leave
+//	admin: clear; password{salt,wrappedKey,joinToken}; kick{seat,data=K2 wrapped under K, + password fields}
+//	server pushes joined/left/msg/cleared/password_changed/kicked{seat,data}/removed/destroyed
 func (h *ChatHandler) Socket(c *gin.Context) {
 	conn, err := websocket.Accept(c.Writer, c.Request, &websocket.AcceptOptions{OriginPatterns: h.origins})
 	if err != nil {
@@ -287,6 +288,26 @@ func (h *ChatHandler) readLoop(ctx context.Context, done context.CancelFunc, con
 			}
 			if code != "" && write(ctx, conn, frame{Type: "error", Code: code}) != nil {
 				return
+			}
+		case "kick":
+			code := ""
+			if f.Salt == "" || f.WrappedKey == "" || f.JoinToken == "" || f.Data == "" || len(f.Data) > maxFieldBytes || f.tooBig() {
+				code = "bad_request"
+			} else {
+				p := chat.PasswordChange{Salt: f.Salt, WrappedKey: f.WrappedKey, JoinToken: f.JoinToken}
+				switch err := h.hub.Kick(roomID, sess.SeatID, f.Seat, p, f.Data); {
+				case errors.Is(err, chat.ErrNotAdmin):
+					code = "not_admin"
+				case err != nil:
+					code = "bad_request"
+				}
+			}
+			if code != "" && write(ctx, conn, frame{Type: "error", Code: code}) != nil {
+				return
+			}
+		case "rename":
+			if !f.tooBig() {
+				_ = h.hub.Rename(roomID, sess.SeatID, f.EncName, f.NameHMAC) // a clash just keeps the old name
 			}
 		case "leave":
 			// The hub closes sess.Out (or destroys the room); the write loop sends the close frame.

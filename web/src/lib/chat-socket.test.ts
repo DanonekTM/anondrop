@@ -343,3 +343,66 @@ describe("ChatClient password change", () => {
     expect(events).toContainEqual({ type: "ended", reason: "password_changed" });
   });
 });
+
+describe("ChatClient kick", () => {
+  const NEW = "password after the kick";
+
+  it("admin: rotates to K2, locks K2 under K and the new password, and seals later messages under K2", async () => {
+    const { server, client } = setup();
+    await client.join({ password: PASSWORD, name: "Ann", adminKey: "ADM-X" });
+
+    await client.kick("S9", NEW);
+    await until(() => server.received.some((f) => f.type === "kick"));
+    const f = server.received.find((f) => f.type === "kick")!;
+    expect(f.seat).toBe("S9");
+    expect(JSON.stringify(f)).not.toContain(NEW);
+
+    const k2 = await unwrapRoomKey(f.data as string, k.aes);
+    const d = await deriveFromPassword(NEW, f.salt as string);
+    expect(f.joinToken).toBe(d.joinToken);
+    const viaPassword = await unwrapRoomKey(f.wrappedKey as string, d.wrapKey);
+    expect(await open(viaPassword, await seal(k2, "same"))).toBe("same");
+
+    await until(() => server.received.some((f) => f.type === "rename"));
+    const rename = server.received.find((f) => f.type === "rename")!;
+    expect(await open(k2, rename.encName as string)).toBe("Ann");
+
+    await client.send("only for those who stayed");
+    await until(() => server.received.some((f) => f.type === "msg"));
+    const msg = server.received.find((f) => f.type === "msg")!;
+    await expect(open(k, msg.data as string)).rejects.toThrow();
+    expect(await open(k2, msg.data as string)).toMatchObject({ text: "only for those who stayed" });
+  });
+
+  it("member: switches to K2, re-sends its name under K2, and still reads stragglers under K", async () => {
+    const { server, events, client } = setup();
+    await client.join({ password: PASSWORD, name: "Sam" });
+    const k2 = await generateRoomKey();
+
+    server.last.push({ type: "kicked", seat: "S9", data: await wrapRoomKey(k2, k.aes) });
+    await until(() => events.some((e) => e.type === "kicked"));
+    expect(events).toContainEqual({ type: "kicked", seat: "S9" });
+
+    await until(() => server.received.some((f) => f.type === "rename"));
+    const rename = server.received.find((f) => f.type === "rename")!;
+    expect(await open(k2, rename.encName as string)).toBe("Sam");
+    expect(rename.nameHMAC).toBe(await nameFingerprint(k2, "Sam"));
+    expect(client.key).toBeDefined();
+    expect(await open(client.key!, await seal(k2, "x"))).toBe("x");
+
+    server.last.push({ type: "msg", seat: "S1", data: await seal(k, { text: "sent just before", ts: 1 }) });
+    server.last.push({ type: "msg", seat: "S1", data: await seal(k2, { text: "sent after", ts: 2 }) });
+    await until(() => events.filter((e) => e.type === "msg").length === 2);
+  });
+
+  it("kicked member: ends with 'kicked'", async () => {
+    const { server, events, client } = setup();
+    await client.join({ password: PASSWORD, name: "Sam" });
+
+    server.last.push({ type: "removed" });
+    server.last.serverClose(4001, "left");
+    await until(() => events.some((e) => e.type === "ended"));
+
+    expect(events).toContainEqual({ type: "ended", reason: "kicked" });
+  });
+});

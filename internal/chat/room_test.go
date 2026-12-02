@@ -393,3 +393,72 @@ func TestChangePassword(t *testing.T) {
 		t.Fatalf("connected member should be unaffected: %v", err)
 	}
 }
+
+func TestKickRevokesSeatAndRekeysOthers(t *testing.T) {
+	h := testHub(t, Config{})
+	id := mustCreate(t, h, time.Hour)
+	a := mustJoin(t, h, admin(id))
+	s := mustJoin(t, h, member(id, "sam"))
+	b := mustJoin(t, h, member(id, "bob"))
+	waitEvent(t, a.Out)
+	waitEvent(t, a.Out)
+	waitEvent(t, s.Out) // bob joined
+
+	change := PasswordChange{Salt: "salt2", WrappedKey: "wrapped2", JoinToken: "join2"}
+	if err := h.Kick(id, s.SeatID, b.SeatID, change, "k2-under-k"); !errors.Is(err, ErrNotAdmin) {
+		t.Fatalf("member kick: %v, want ErrNotAdmin", err)
+	}
+	if err := h.Kick(id, a.SeatID, a.SeatID, change, "k2-under-k"); !errors.Is(err, ErrBadTarget) {
+		t.Fatalf("self kick: %v, want ErrBadTarget", err)
+	}
+	if err := h.Kick(id, a.SeatID, s.SeatID, change, "k2-under-k"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The kicked seat gets only "removed", never the new key.
+	if e := waitEvent(t, s.Out); e.Type != "removed" {
+		t.Fatalf("kicked got %+v, want removed", e)
+	}
+	if e, ok := <-s.Out; ok {
+		t.Fatalf("kicked channel should be closed, got %+v", e)
+	}
+	for _, out := range []<-chan Event{a.Out, b.Out} {
+		if e := waitEvent(t, out); e.Type != "kicked" || e.Seat != s.SeatID || e.Data != "k2-under-k" {
+			t.Fatalf("got %+v, want kicked with rekey", e)
+		}
+	}
+
+	// Old password and the kicked session token are both dead.
+	if _, err := h.Unlock(id, joinTok); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("old token: %v", err)
+	}
+	if _, err := h.Join(JoinRequest{RoomID: id, JoinToken: "join2", SessionToken: s.SessionToken}); !errors.Is(err, ErrNameRequired) {
+		t.Fatalf("kicked session token reclaimed a seat: %v", err)
+	}
+}
+
+func TestRenameUnderNewKey(t *testing.T) {
+	h := testHub(t, Config{})
+	id := mustCreate(t, h, time.Hour)
+	a := mustJoin(t, h, admin(id))
+	s := mustJoin(t, h, member(id, "sam"))
+
+	if err := h.Rename(id, s.SeatID, "enc2-sam", "mac-admin"); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("rename onto another seat's name: %v, want ErrNameTaken", err)
+	}
+	if err := h.Rename(id, s.SeatID, "enc2-sam", "mac2-sam"); err != nil {
+		t.Fatal(err)
+	}
+	// A held seat that reconnects after a rekey can refresh its name the same way.
+	h.Disconnect(id, a.SeatID, a.Out)
+	mustJoin(t, h, JoinRequest{RoomID: id, JoinToken: joinTok, SessionToken: a.SessionToken, EncName: "enc2-admin", NameHMAC: "mac2-admin"})
+
+	late := mustJoin(t, h, member(id, "late"))
+	names := map[string]string{}
+	for _, m := range late.Members {
+		names[m.Seat] = m.EncName
+	}
+	if names[s.SeatID] != "enc2-sam" || names[a.SeatID] != "enc2-admin" {
+		t.Fatalf("members %+v", late.Members)
+	}
+}
