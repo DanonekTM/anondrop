@@ -43,3 +43,18 @@ func TestTrustedProxiesDefaultToLocalhost(t *testing.T) {
 		t.Errorf("trusted proxies = %q, want %q", cfg.Server.TrustedProxies, want)
 	}
 }
+
+func TestChatDefaultsWhenMissing(t *testing.T) {
+	dir := t.TempDir()
+	yaml := "server:\n  port: 8081\nsecrets:\n  storage_path: data\n"
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(yaml), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Chat.IdleTimeoutMinutes != 30 || cfg.Chat.SeatHoldSeconds != 120 || cfg.Chat.MaxRooms != 1000 {
+		t.Errorf("chat defaults = %+v", cfg.Chat)
+	}
+}

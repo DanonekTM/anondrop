@@ -23,6 +23,12 @@ rate_limit:
     view_secret_by_name:
       requests_per_hour: 1000
       requests_per_minute: 100
+    create_chat:
+      requests_per_hour: 30
+      requests_per_minute: 5
+    chat_socket: # every join attempt and reconnect opens a socket
+      requests_per_hour: 600
+      requests_per_minute: 30
   default:
     requests_per_hour: 1000
     requests_per_minute: 100
@@ -31,6 +37,11 @@ secrets:
   max_size_bytes: 500
   storage_path: "data/secrets"
   cleanup_interval_sec: 30 # Run cleanup every 30 seconds
+
+chat:
+  idle_timeout_minutes: 30 # a room with no messages for this long is deleted
+  seat_hold_seconds: 120 # a member who drops keeps their seat this long
+  max_rooms: 1000 # across the whole server; rooms live in memory
 
 redis:
   host: "localhost"

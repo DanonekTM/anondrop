@@ -261,6 +261,11 @@ func formatStatus(enabled bool) string {
 // GinLogger returns a gin.HandlerFunc (middleware) that logs requests using our custom logger
 func GinLogger() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		// Chat leaves no trail: no IP, user agent or timing for its routes.
+		if strings.HasPrefix(c.Request.URL.Path, "/api/chat") {
+			c.Next()
+			return
+		}
 		start := time.Now()
 		path := c.Request.URL.Path
 		raw := c.Request.URL.RawQuery

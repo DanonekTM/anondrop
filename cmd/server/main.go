@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -15,6 +16,7 @@ import (
 
 	"secrets-share/internal/api/handlers"
 	"secrets-share/internal/captcha"
+	"secrets-share/internal/chat"
 	"secrets-share/internal/config"
 	"secrets-share/internal/encryption"
 	"secrets-share/internal/logger"
@@ -35,6 +37,8 @@ func getRateLimits(c *gin.Context, cfg *config.Config) (int, int) {
 		"/api/secrets":            "create_secret",
 		"/api/secrets/:id":        "view_secret",
 		"/api/secrets/name/:name": "view_secret_by_name",
+		"/api/chat":               "create_chat",
+		"/api/chat/ws":            "chat_socket",
 	}
 
 	if configKey, exists := routeMap[route]; exists {
@@ -160,6 +164,17 @@ func main() {
 	// Initialize secret handler
 	secretHandler := handlers.NewSecretAPIHandler(fileStore, redisStore, encryptor, turnstileClient, cfg)
 
+	var chatCaptcha captcha.TurnstileVerifier
+	if cfg.Security.EnableCaptcha {
+		chatCaptcha = turnstileClient
+	}
+	// Chat rooms live only in memory: a restart wipes them all, which is fine for temporary rooms.
+	chatHandler := handlers.NewChatHandler(chat.NewHub(chat.Config{
+		IdleTimeout: time.Duration(cfg.Chat.IdleTimeoutMinutes) * time.Minute,
+		SeatHold:    time.Duration(cfg.Chat.SeatHoldSeconds) * time.Second,
+		MaxRooms:    cfg.Chat.MaxRooms,
+	}), chatCaptcha, cfg.CORS.AllowedOrigins)
+
 	// Log startup information
 	envVars := map[string]string{
 		"SERVER_ENCRYPTION_KEY": os.Getenv("SERVER_ENCRYPTION_KEY"),
@@ -233,10 +248,11 @@ func main() {
 				return
 			}
 			if !allowed {
-				logger.RateLimit("Rate limit exceeded", map[string]interface{}{
-					"route": route,
-					"ip":    ip,
-				})
+				entry := map[string]interface{}{"route": route}
+				if !strings.HasPrefix(route, "/api/chat") { // chat leaves no IP trail
+					entry["ip"] = ip
+				}
+				logger.RateLimit("Rate limit exceeded", entry)
 				c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
 					"error": "Rate limit exceeded. Please try again later.",
 				})
@@ -254,6 +270,12 @@ func main() {
 			secrets.POST("", secretHandler.CreateSecret)
 			secrets.POST("/name/:name", secretHandler.GetSecretByName)
 			secrets.POST("/:id", secretHandler.GetSecret)
+		}
+
+		chatRoutes := api.Group("/chat")
+		{
+			chatRoutes.POST("", chatHandler.CreateRoom)
+			chatRoutes.GET("/ws", chatHandler.Socket)
 		}
 	}
 

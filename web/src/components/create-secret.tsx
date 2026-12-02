@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef } from "react";
 import { motion } from "framer-motion";
 import { toast } from "sonner";
 import { Card } from "@/components/ui/card";
@@ -14,15 +14,10 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Eye, EyeOff, Info, Link, Copy, Check } from "lucide-react";
+import { Eye, EyeOff, Link, Copy, Check } from "lucide-react";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Label } from "@/components/ui/label";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
+import { InfoTip } from "@/components/info-tip";
 import { Turnstile, resetTurnstile } from "@/components/ui/turnstile";
 import { createSecret } from "@/lib/api";
 import { cn } from "@/lib/utils";
@@ -58,7 +53,6 @@ export function CreateSecret() {
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [successDialogOpen, setSuccessDialogOpen] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [activeTooltip, setActiveTooltip] = useState<string | null>(null);
 
   const handleCopy = async (textOrEvent: string | React.MouseEvent) => {
     try {
@@ -197,56 +191,6 @@ export function CreateSecret() {
     }
   };
 
-  const renderInfo = (content: string) => {
-    const tooltipId = content.slice(0, 20); // Use part of content as unique ID
-
-    return (
-      <TooltipProvider>
-        <Tooltip open={activeTooltip === tooltipId}>
-          <TooltipTrigger asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              className="h-4 w-4 p-0 ml-2"
-              onClick={(e) => {
-                e.preventDefault();
-                setActiveTooltip(
-                  activeTooltip === tooltipId ? null : tooltipId
-                );
-              }}
-            >
-              <Info className="h-4 w-4 text-muted-foreground hover:text-foreground" />
-              <span className="sr-only">More information</span>
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent
-            side="top"
-            className="max-w-[280px] text-sm break-words bg-popover border border-border shadow-md px-3 py-2 rounded-md mx-2 w-[calc(100vw-1rem)] sm:w-auto"
-            sideOffset={5}
-          >
-            {content}
-          </TooltipContent>
-        </Tooltip>
-      </TooltipProvider>
-    );
-  };
-
-  // Add click outside handler to close tooltip
-  useEffect(() => {
-    const handleClickOutside = (event: MouseEvent) => {
-      if (
-        activeTooltip &&
-        !(event.target as Element).closest('[role="tooltip"]')
-      ) {
-        setActiveTooltip(null);
-      }
-    };
-
-    document.addEventListener("click", handleClickOutside);
-    return () => document.removeEventListener("click", handleClickOutside);
-  }, [activeTooltip]);
-
   return (
     <>
       <Card className="p-8 shadow-lg border-2">
@@ -316,9 +260,7 @@ export function CreateSecret() {
           <div className="space-y-2">
             <div className="flex items-center">
               <Label htmlFor="customName">Custom Name (optional)</Label>
-              {renderInfo(
-                `Optional. Without it, the link is the only way to view the secret. ${CUSTOM_NAME_MIN} to ${CUSTOM_NAME_MAX} letters and numbers; anyone who guesses the name can fetch the encrypted secret, so pick something hard to guess.`
-              )}
+              <InfoTip content={`Optional. Without it, the link is the only way to view the secret. ${CUSTOM_NAME_MIN} to ${CUSTOM_NAME_MAX} letters and numbers; anyone who guesses the name can fetch the encrypted secret, so pick something hard to guess.`} />
             </div>
             <Input
               id="customName"
@@ -365,9 +307,7 @@ export function CreateSecret() {
                 <Label htmlFor="burn" className="cursor-pointer">
                   Burn after reading
                 </Label>
-                {renderInfo(
-                  "The secret will be permanently deleted after being viewed once."
-                )}
+                <InfoTip content={"The secret will be permanently deleted after being viewed once."} />
               </div>
             </div>
 
@@ -376,11 +316,9 @@ export function CreateSecret() {
                 className={cn(isBurnAfterReading && "text-muted-foreground")}
               >
                 Expiry Time
-                {renderInfo(
-                  isBurnAfterReading
+                <InfoTip content={isBurnAfterReading
                     ? "Expiry time is not applicable for burn-after-reading secrets"
-                    : "Select when the secret should expire"
-                )}
+                    : "Select when the secret should expire"} />
               </Label>
               <RadioGroup
                 value={expiryOption}
