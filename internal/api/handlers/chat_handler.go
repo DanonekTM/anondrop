@@ -10,6 +10,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 	"github.com/gin-gonic/gin"
 
+	"secrets-share/internal/captcha"
 	"secrets-share/internal/chat"
 )
 
@@ -41,19 +42,21 @@ var chatLifetimes = map[string]time.Duration{
 }
 
 type ChatHandler struct {
-	hub *chat.Hub
+	hub     *chat.Hub
+	captcha captcha.TurnstileVerifier // nil when captcha is disabled
 }
 
-func NewChatHandler(hub *chat.Hub) *ChatHandler {
-	return &ChatHandler{hub: hub}
+func NewChatHandler(hub *chat.Hub, verifier captcha.TurnstileVerifier) *ChatHandler {
+	return &ChatHandler{hub: hub, captcha: verifier}
 }
 
 type createRoomRequest struct {
-	Salt       string `json:"salt" binding:"required,max=1024"`
-	WrappedKey string `json:"wrappedKey" binding:"required,max=1024"`
-	JoinToken  string `json:"joinToken" binding:"required,max=1024"`
-	AdminKey   string `json:"adminKey" binding:"required,max=1024"`
-	Lifetime   string `json:"lifetime"`
+	Salt         string `json:"salt" binding:"required,max=1024"`
+	WrappedKey   string `json:"wrappedKey" binding:"required,max=1024"`
+	JoinToken    string `json:"joinToken" binding:"required,max=1024"`
+	AdminKey     string `json:"adminKey" binding:"required,max=1024"`
+	Lifetime     string `json:"lifetime"`
+	CaptchaToken string `json:"captchaToken"`
 }
 
 func (h *ChatHandler) CreateRoom(c *gin.Context) {
@@ -61,6 +64,17 @@ func (h *ChatHandler) CreateRoom(c *gin.Context) {
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request format"})
 		return
+	}
+	if h.captcha != nil {
+		result, err := h.captcha.Verify(req.CaptchaToken, c.ClientIP())
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to verify captcha"})
+			return
+		}
+		if !result.Success {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid captcha"})
+			return
+		}
 	}
 	if req.Lifetime == "" {
 		req.Lifetime = "12h"

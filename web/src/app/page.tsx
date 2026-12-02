@@ -3,6 +3,7 @@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { CreateSecret } from "@/components/create-secret";
 import { ViewSecret } from "@/components/view-secret";
+import { CreateChat } from "@/components/create-chat";
 import { motion } from "framer-motion";
 import { useState } from "react";
 import { TabsContext } from "./tabs-context";
@@ -31,15 +32,19 @@ export default function Home() {
               onValueChange={setActiveTab}
               className="w-full"
             >
-              <TabsList className="grid w-full grid-cols-2 mb-8">
+              <TabsList className="grid w-full grid-cols-3 mb-8">
                 <TabsTrigger value="create">Create Secret</TabsTrigger>
                 <TabsTrigger value="view">View Secret</TabsTrigger>
+                <TabsTrigger value="chat">Chat</TabsTrigger>
               </TabsList>
               <TabsContent value="create" className="mt-0">
                 <CreateSecret />
               </TabsContent>
               <TabsContent value="view" className="mt-0">
                 <ViewSecret />
+              </TabsContent>
+              <TabsContent value="chat" className="mt-0">
+                <CreateChat />
               </TabsContent>
             </Tabs>
           </motion.div>

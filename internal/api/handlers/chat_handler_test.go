@@ -14,7 +14,9 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/mock"
 
+	"secrets-share/internal/captcha"
 	"secrets-share/internal/chat"
 )
 
@@ -24,6 +26,11 @@ const (
 )
 
 func chatServer(t *testing.T, cfg chat.Config) *httptest.Server {
+	t.Helper()
+	return chatServerWithCaptcha(t, cfg, nil)
+}
+
+func chatServerWithCaptcha(t *testing.T, cfg chat.Config, verifier captcha.TurnstileVerifier) *httptest.Server {
 	t.Helper()
 	if cfg.IdleTimeout == 0 {
 		cfg.IdleTimeout = time.Minute
@@ -36,7 +43,7 @@ func chatServer(t *testing.T, cfg chat.Config) *httptest.Server {
 	}
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	h := NewChatHandler(chat.NewHub(cfg))
+	h := NewChatHandler(chat.NewHub(cfg), verifier)
 	r.POST("/api/chat", h.CreateRoom)
 	r.GET("/api/chat/ws", h.Socket)
 	srv := httptest.NewServer(r)
@@ -349,4 +356,27 @@ func TestChatMemberLeaveNotifiesOthers(t *testing.T) {
 		t.Fatalf("got %v", l)
 	}
 	sam.expectClose(StatusLeft)
+}
+
+func TestChatCreateRequiresCaptchaWhenEnabled(t *testing.T) {
+	verifier := new(MockTurnstileClient)
+	verifier.On("Verify", "good", mock.Anything).Return(&captcha.TurnstileResponse{Success: true}, nil)
+	verifier.On("Verify", mock.Anything, mock.Anything).Return(&captcha.TurnstileResponse{Success: false}, nil)
+	srv := chatServerWithCaptcha(t, chat.Config{}, verifier)
+
+	post := func(token string) int {
+		body := `{"salt":"s","wrappedKey":"w","joinToken":"j","adminKey":"a","lifetime":"1h","captchaToken":"` + token + `"}`
+		resp, err := http.Post(srv.URL+"/api/chat", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := post("bad"); code != http.StatusBadRequest {
+		t.Fatalf("bad captcha: status %d, want 400", code)
+	}
+	if code := post("good"); code != http.StatusCreated {
+		t.Fatalf("good captcha: status %d, want 201", code)
+	}
 }

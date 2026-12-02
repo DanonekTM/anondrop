@@ -68,3 +68,26 @@ export async function viewSecretByName(name: string, request: ViewSecretRequest)
 
   return response.json();
 } 
+export interface CreateChatRoomRequest {
+  salt: string;
+  wrappedKey: string;
+  joinToken: string;
+  adminKey: string; // the server stores only its hash
+  lifetime: string; // "1h" | "6h" | "12h" | "24h"
+  captchaToken: string;
+}
+
+export async function createChatRoom(data: CreateChatRoomRequest): Promise<{ roomId: string }> {
+  const response = await fetch(`${API_URL}/api/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(data),
+  });
+
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    throw new Error(error.error || "Failed to create chat room");
+  }
+
+  return response.json();
+}

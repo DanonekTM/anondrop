@@ -161,12 +161,16 @@ func main() {
 	// Initialize secret handler
 	secretHandler := handlers.NewSecretAPIHandler(fileStore, redisStore, encryptor, turnstileClient, cfg)
 
+	var chatCaptcha captcha.TurnstileVerifier
+	if cfg.Security.EnableCaptcha {
+		chatCaptcha = turnstileClient
+	}
 	// Chat rooms live only in memory: a restart wipes them all, which is fine for temporary rooms.
 	chatHandler := handlers.NewChatHandler(chat.NewHub(chat.Config{
 		IdleTimeout: 30 * time.Minute,
 		SeatHold:    2 * time.Minute,
 		MaxRooms:    1000,
-	}))
+	}), chatCaptcha)
 
 	// Log startup information
 	envVars := map[string]string{
