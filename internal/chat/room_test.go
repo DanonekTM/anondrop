@@ -15,16 +15,22 @@ const (
 func testHub(t *testing.T, cfg Config) *Hub {
 	t.Helper()
 	if cfg.IdleTimeout == 0 {
-		cfg.IdleTimeout = time.Minute
+		cfg.IdleTimeout = 30 * time.Minute
 	}
 	if cfg.SeatHold == 0 {
-		cfg.SeatHold = time.Minute
+		cfg.SeatHold = 2 * time.Minute
 	}
 	if cfg.MaxRooms == 0 {
 		cfg.MaxRooms = 100
 	}
+	if cfg.Clock == nil {
+		cfg.Clock = newFakeClock()
+	}
 	return NewHub(cfg)
 }
+
+// advance moves the hub's fake clock, firing any timers that come due.
+func advance(h *Hub, d time.Duration) { h.cfg.Clock.(*fakeClock).Advance(d) }
 
 func mustCreate(t *testing.T, h *Hub, lifetime time.Duration) string {
 	t.Helper()
@@ -78,23 +84,19 @@ func noEvent(t *testing.T, out <-chan Event) {
 	}
 }
 
-func waitGone(t *testing.T, h *Hub, id string, within time.Duration) {
-	t.Helper()
-	deadline := time.Now().Add(within)
-	for h.Exists(id) {
-		if time.Now().After(deadline) {
-			t.Fatalf("room %s still exists after %v", id, within)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-}
-
 func TestIdleTimeoutDestroysRoom(t *testing.T) {
-	h := testHub(t, Config{IdleTimeout: 50 * time.Millisecond})
+	h := testHub(t, Config{IdleTimeout: 30 * time.Minute})
 	id := mustCreate(t, h, time.Hour)
 	s := mustJoin(t, h, admin(id))
 
-	waitGone(t, h, id, time.Second)
+	advance(h, 29*time.Minute)
+	if !h.Exists(id) {
+		t.Fatal("room gone before the idle timeout")
+	}
+	advance(h, time.Minute)
+	if h.Exists(id) {
+		t.Fatal("room still there after the idle timeout")
+	}
 
 	e := waitEvent(t, s.Out)
 	if e.Type != "destroyed" || e.Reason != ReasonIdle {
@@ -109,24 +111,20 @@ func TestIdleTimeoutDestroysRoom(t *testing.T) {
 }
 
 func TestMessageResetsIdleButNotLifetime(t *testing.T) {
-	h := testHub(t, Config{IdleTimeout: 80 * time.Millisecond})
-	id := mustCreate(t, h, 300*time.Millisecond)
+	h := testHub(t, Config{IdleTimeout: 30 * time.Minute})
+	id := mustCreate(t, h, time.Hour)
 	a := mustJoin(t, h, admin(id))
-	start := time.Now()
 
-	for time.Since(start) < 200*time.Millisecond {
+	for i := 0; i < 2; i++ { // a message every 20 minutes, 40 minutes in total
+		advance(h, 20*time.Minute)
 		if err := h.Message(id, a.SeatID, "ct"); err != nil {
 			t.Fatalf("message: %v", err)
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
 	if !h.Exists(id) {
 		t.Fatal("messages should keep the room alive past the idle timeout")
 	}
-	for h.Exists(id) && time.Since(start) < 2*time.Second {
-		_ = h.Message(id, a.SeatID, "ct")
-		time.Sleep(20 * time.Millisecond)
-	}
+	advance(h, 20*time.Minute) // 60 minutes: the lifetime
 	if h.Exists(id) {
 		t.Fatal("room should die at its lifetime even with constant messages")
 	}
@@ -234,14 +232,14 @@ func TestSixthMemberRejected(t *testing.T) {
 }
 
 func TestAdminLeaveDestroysButDisconnectDoesNot(t *testing.T) {
-	h := testHub(t, Config{SeatHold: 20 * time.Millisecond})
+	h := testHub(t, Config{SeatHold: 2 * time.Minute})
 	id := mustCreate(t, h, time.Hour)
 	a := mustJoin(t, h, admin(id))
 	s := mustJoin(t, h, member(id, "sam"))
 	waitEvent(t, a.Out)
 
 	h.Disconnect(id, a.SeatID, a.Out)
-	time.Sleep(60 * time.Millisecond)
+	advance(h, 5*time.Minute)
 	if !h.Exists(id) {
 		t.Fatal("admin disconnect must not destroy the room")
 	}
@@ -261,7 +259,7 @@ func TestAdminLeaveDestroysButDisconnectDoesNot(t *testing.T) {
 }
 
 func TestReconnectKeepsSeatAndHoldExpiryFreesIt(t *testing.T) {
-	h := testHub(t, Config{SeatHold: 40 * time.Millisecond})
+	h := testHub(t, Config{SeatHold: 2 * time.Minute})
 	id := mustCreate(t, h, time.Hour)
 	a := mustJoin(t, h, admin(id))
 	s := mustJoin(t, h, member(id, "sam"))
@@ -277,6 +275,9 @@ func TestReconnectKeepsSeatAndHoldExpiryFreesIt(t *testing.T) {
 
 	// Stay away past the hold: seat freed, others told.
 	h.Disconnect(id, s2.SeatID, s2.Out)
+	advance(h, time.Minute)
+	noEvent(t, a.Out)
+	advance(h, time.Minute)
 	e := waitEvent(t, a.Out)
 	if e.Type != "left" || e.Seat != s.SeatID {
 		t.Fatalf("got %+v, want left for sam", e)
@@ -287,7 +288,7 @@ func TestReconnectKeepsSeatAndHoldExpiryFreesIt(t *testing.T) {
 }
 
 func TestStaleDisconnectAfterReconnectIsIgnored(t *testing.T) {
-	h := testHub(t, Config{SeatHold: 20 * time.Millisecond})
+	h := testHub(t, Config{SeatHold: 2 * time.Minute})
 	id := mustCreate(t, h, time.Hour)
 	a := mustJoin(t, h, admin(id))
 	s := mustJoin(t, h, member(id, "sam"))
@@ -298,7 +299,7 @@ func TestStaleDisconnectAfterReconnectIsIgnored(t *testing.T) {
 		t.Fatal("old connection's channel should be closed when the seat is reclaimed")
 	}
 	h.Disconnect(id, s.SeatID, s.Out) // old socket's cleanup arrives late
-	time.Sleep(60 * time.Millisecond)
+	advance(h, 5*time.Minute)
 	noEvent(t, a.Out)
 	if err := h.Message(id, s2.SeatID, "still here"); err != nil {
 		t.Fatalf("seat should still be live: %v", err)
@@ -339,7 +340,7 @@ func TestFreshJoinNeedsAName(t *testing.T) {
 }
 
 func TestClearIsAdminOnlyAndDoesNotResetIdle(t *testing.T) {
-	h := testHub(t, Config{IdleTimeout: 120 * time.Millisecond})
+	h := testHub(t, Config{IdleTimeout: 30 * time.Minute})
 	id := mustCreate(t, h, time.Hour)
 	a := mustJoin(t, h, admin(id))
 	s := mustJoin(t, h, member(id, "sam"))
@@ -350,7 +351,7 @@ func TestClearIsAdminOnlyAndDoesNotResetIdle(t *testing.T) {
 	}
 	noEvent(t, a.Out)
 
-	time.Sleep(60 * time.Millisecond)
+	advance(h, 20*time.Minute)
 	if err := h.Clear(id, a.SeatID); err != nil {
 		t.Fatal(err)
 	}
@@ -358,7 +359,10 @@ func TestClearIsAdminOnlyAndDoesNotResetIdle(t *testing.T) {
 		t.Fatalf("got %+v, want cleared", e)
 	}
 	noEvent(t, a.Out)
-	waitGone(t, h, id, 100*time.Millisecond) // the clear didn't buy more idle time
+	advance(h, 10*time.Minute)
+	if h.Exists(id) {
+		t.Fatal("the clear must not buy more idle time")
+	}
 }
 
 func TestChangePassword(t *testing.T) {
@@ -464,21 +468,21 @@ func TestRenameUnderNewKey(t *testing.T) {
 }
 
 func TestSessionReportsTimeLeft(t *testing.T) {
-	h := testHub(t, Config{IdleTimeout: 200 * time.Millisecond})
+	h := testHub(t, Config{IdleTimeout: 30 * time.Minute})
 	id := mustCreate(t, h, time.Hour)
 	a := mustJoin(t, h, admin(id))
-	if a.IdleTimeout != 200*time.Millisecond || a.IdleLeft <= 150*time.Millisecond || a.LifetimeLeft <= 59*time.Minute {
+	if a.IdleTimeout != 30*time.Minute || a.IdleLeft != 30*time.Minute || a.LifetimeLeft != time.Hour {
 		t.Fatalf("session times %v %v %v", a.IdleTimeout, a.IdleLeft, a.LifetimeLeft)
 	}
 
-	time.Sleep(100 * time.Millisecond)
-	if s := mustJoin(t, h, member(id, "sam")); s.IdleLeft > 120*time.Millisecond {
-		t.Fatalf("idle left %v should have dropped", s.IdleLeft)
+	advance(h, 10*time.Minute)
+	if s := mustJoin(t, h, member(id, "sam")); s.IdleLeft != 20*time.Minute || s.LifetimeLeft != 50*time.Minute {
+		t.Fatalf("after 10 min: idle %v, lifetime %v", s.IdleLeft, s.LifetimeLeft)
 	}
 	if err := h.Message(id, a.SeatID, "ct"); err != nil {
 		t.Fatal(err)
 	}
-	if b := mustJoin(t, h, member(id, "bob")); b.IdleLeft <= 150*time.Millisecond {
+	if b := mustJoin(t, h, member(id, "bob")); b.IdleLeft != 30*time.Minute {
 		t.Fatalf("idle left %v should reset after a message", b.IdleLeft)
 	}
 }

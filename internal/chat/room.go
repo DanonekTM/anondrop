@@ -39,8 +39,8 @@ type tries struct {
 	reset time.Time
 }
 
-func (t *tries) blocked(max int) bool {
-	if now := time.Now(); now.After(t.reset) {
+func (t *tries) blocked(now time.Time, max int) bool {
+	if now.After(t.reset) {
 		t.fails, t.reset = 0, now.Add(tryWindow)
 	}
 	return t.fails >= max
@@ -71,7 +71,25 @@ type Config struct {
 	IdleTimeout time.Duration // no messages for this long destroys the room
 	SeatHold    time.Duration // how long a dropped member keeps their seat
 	MaxRooms    int
+	Clock       Clock // nil means the real clock; tests pass a fake one
 }
+
+// Clock is the hub's source of time, so tests can move time instead of sleeping.
+type Clock interface {
+	Now() time.Time
+	AfterFunc(d time.Duration, f func()) Timer
+}
+
+// Timer is satisfied by *time.Timer.
+type Timer interface {
+	Stop() bool
+	Reset(d time.Duration) bool
+}
+
+type realClock struct{}
+
+func (realClock) Now() time.Time                            { return time.Now() }
+func (realClock) AfterFunc(d time.Duration, f func()) Timer { return time.AfterFunc(d, f) }
 
 // Event is pushed to a connected seat. Data is an opaque ciphertext.
 type Event struct {
@@ -116,7 +134,7 @@ type seat struct {
 	isAdmin     bool
 	sessionHash [32]byte
 	out         chan Event // nil while disconnected
-	hold        *time.Timer
+	hold        Timer
 	holdGen     int
 }
 
@@ -133,8 +151,8 @@ type room struct {
 	adminTries tries
 	joinTries  tries             // all IPs together
 	ipTries    map[string]*tries // keyed by owner hash of the IP
-	idle       *time.Timer
-	lifetime   *time.Timer
+	idle       Timer
+	lifetime   Timer
 }
 
 type Hub struct {
@@ -146,6 +164,9 @@ type Hub struct {
 }
 
 func NewHub(cfg Config) *Hub {
+	if cfg.Clock == nil {
+		cfg.Clock = realClock{}
+	}
 	return &Hub{cfg: cfg, rooms: make(map[string]*room), owners: make(map[string]int), ownerKey: []byte(rand.Text())}
 }
 
@@ -181,15 +202,15 @@ func (h *Hub) Create(salt, wrappedKey, joinToken, adminKey string, lifetime time
 		joinHash:   hash(joinToken),
 		adminHash:  hash(adminKey),
 		seats:      make(map[string]*seat),
-		idleAt:     time.Now().Add(h.cfg.IdleTimeout),
-		endAt:      time.Now().Add(lifetime),
+		idleAt:     h.cfg.Clock.Now().Add(h.cfg.IdleTimeout),
+		endAt:      h.cfg.Clock.Now().Add(lifetime),
 		owner:      owner,
 	}
 	if owner != "" {
 		h.owners[owner]++
 	}
-	r.idle = time.AfterFunc(h.cfg.IdleTimeout, func() { h.expire(r, ReasonIdle) })
-	r.lifetime = time.AfterFunc(lifetime, func() { h.expire(r, ReasonLifetime) })
+	r.idle = h.cfg.Clock.AfterFunc(h.cfg.IdleTimeout, func() { h.expire(r, ReasonIdle) })
+	r.lifetime = h.cfg.Clock.AfterFunc(lifetime, func() { h.expire(r, ReasonLifetime) })
 	h.rooms[r.id] = r
 	return r.id, nil
 }
@@ -218,8 +239,9 @@ func (h *Hub) Unlock(roomID, joinToken, ip string) (string, error) {
 	if r == nil {
 		return "", ErrNotFound
 	}
-	perIP := r.ipTry(h.ownerHash(ip))
-	if r.joinTries.blocked(joinTriesPerRoom) || perIP.blocked(joinTriesPerIP) {
+	now := h.cfg.Clock.Now()
+	perIP := r.ipTry(now, h.ownerHash(ip))
+	if r.joinTries.blocked(now, joinTriesPerRoom) || perIP.blocked(now, joinTriesPerIP) {
 		return "", ErrRateLimited
 	}
 	if !hashEq(r.joinHash, hash(joinToken)) {
@@ -250,7 +272,7 @@ func (h *Hub) Join(req JoinRequest) (*Session, error) {
 	}
 
 	if req.AdminKey != "" {
-		if r.adminTries.blocked(adminTries) {
+		if r.adminTries.blocked(h.cfg.Clock.Now(), adminTries) {
 			return nil, ErrRateLimited
 		}
 		if !hashEq(r.adminHash, hash(req.AdminKey)) {
@@ -281,12 +303,11 @@ func (h *Hub) Join(req JoinRequest) (*Session, error) {
 	return h.connect(r, s, rand.Text()), nil
 }
 
-func (r *room) ipTry(key string) *tries {
+func (r *room) ipTry(now time.Time, key string) *tries {
 	if r.ipTries == nil {
 		r.ipTries = make(map[string]*tries)
 	}
 	if len(r.ipTries) > maxTrackedIPs {
-		now := time.Now()
 		for k, t := range r.ipTries {
 			if now.After(t.reset) {
 				delete(r.ipTries, k)
@@ -337,7 +358,7 @@ func (h *Hub) connect(r *room, s *seat, token string) *Session {
 	}
 	return &Session{
 		SeatID: s.id, SessionToken: token, IsAdmin: s.isAdmin, WrappedKey: r.wrappedKey, Members: members, Out: s.out,
-		IdleTimeout: h.cfg.IdleTimeout, IdleLeft: time.Until(r.idleAt), LifetimeLeft: time.Until(r.endAt),
+		IdleTimeout: h.cfg.IdleTimeout, IdleLeft: r.idleAt.Sub(h.cfg.Clock.Now()), LifetimeLeft: r.endAt.Sub(h.cfg.Clock.Now()),
 	}
 }
 
@@ -349,7 +370,7 @@ func (h *Hub) Message(roomID, seatID, data string) error {
 	if r == nil || r.seats[seatID] == nil {
 		return ErrNotFound
 	}
-	r.idleAt = time.Now().Add(h.cfg.IdleTimeout)
+	r.idleAt = h.cfg.Clock.Now().Add(h.cfg.IdleTimeout)
 	r.idle.Reset(h.cfg.IdleTimeout)
 	h.broadcast(r, seatID, Event{Type: "msg", Seat: seatID, Data: data})
 	return nil
@@ -477,7 +498,7 @@ func (h *Hub) drop(r *room, s *seat) {
 	}
 	s.holdGen++
 	gen := s.holdGen
-	s.hold = time.AfterFunc(h.cfg.SeatHold, func() {
+	s.hold = h.cfg.Clock.AfterFunc(h.cfg.SeatHold, func() {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		if h.rooms[r.id] == r && r.seats[s.id] == s && s.out == nil && s.holdGen == gen {
@@ -529,7 +550,7 @@ func (h *Hub) expire(r *room, reason Reason) {
 		return
 	}
 	// A message may have reset the idle timer while this callback was already queued.
-	if reason == ReasonIdle && time.Now().Before(r.idleAt) {
+	if reason == ReasonIdle && h.cfg.Clock.Now().Before(r.idleAt) {
 		return
 	}
 	h.destroy(r, reason)
