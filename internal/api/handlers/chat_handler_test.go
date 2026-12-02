@@ -556,3 +556,23 @@ func TestChatMessageFloodIsDropped(t *testing.T) {
 	}
 	admin.silent()
 }
+
+func TestChatEveryFrameTypeCountsTowardTheRateLimitButLeaveAlwaysWorks(t *testing.T) {
+	srv := chatServer(t, chat.Config{})
+	room := createRoom(t, srv, "1h")
+	admin, _ := enter(t, srv, room, asAdmin("ann"))
+	sam, sw := enter(t, srv, room, asMember("sam"))
+	admin.expect("joined")
+
+	for i := 0; i < maxMsgsPerWindow+1; i++ {
+		sam.send(map[string]any{"type": "noise", "data": strings.Repeat("x", 1000)})
+	}
+	if e := sam.expect("error"); e["code"] != "too_fast" {
+		t.Fatalf("got %v", e)
+	}
+
+	sam.send(map[string]any{"type": "leave"})
+	if l := admin.expect("left"); l["seat"] != sw["seat"] {
+		t.Fatalf("got %v", l)
+	}
+}

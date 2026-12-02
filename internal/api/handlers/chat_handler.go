@@ -32,7 +32,7 @@ const (
 	maxFrameBytes    = 32 << 10
 	maxFieldBytes    = 1 << 10 // salt, keys, tokens, encrypted names
 	handshakeTimeout = 30 * time.Second
-	maxMsgsPerWindow = 30 // per connection; extra messages are dropped with "too_fast"
+	maxMsgsPerWindow = 30 // frames per connection per window; extras are dropped with "too_fast"
 	msgWindow        = 10 * time.Second
 	pingInterval     = 30 * time.Second
 	writeTimeout     = 10 * time.Second
@@ -283,8 +283,9 @@ func (h *ChatHandler) readLoop(ctx context.Context, done context.CancelFunc, con
 		if wsjson.Read(ctx, conn, &f) != nil {
 			return
 		}
-		switch f.Type {
-		case "msg":
+		// Every frame counts, so a connection can't make the server parse floods of
+		// other types; leave never does, so Evacuate always gets through.
+		if f.Type != "leave" {
 			if time.Since(windowStart) > msgWindow {
 				sent, windowStart = 0, time.Now()
 			}
@@ -294,6 +295,9 @@ func (h *ChatHandler) readLoop(ctx context.Context, done context.CancelFunc, con
 				}
 				continue
 			}
+		}
+		switch f.Type {
+		case "msg":
 			if len(f.Data) > maxMessageBytes {
 				if write(ctx, conn, frame{Type: "error", Code: "too_long"}) != nil {
 					return
