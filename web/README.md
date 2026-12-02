@@ -1,6 +1,6 @@
-# Secrets Share Frontend
+# AnonDrop Frontend
 
-A Next.js frontend for the Secrets Share service, providing a modern and secure interface for sharing encrypted messages.
+The Next.js frontend for AnonDrop: one-time encrypted secrets and temporary end-to-end encrypted group chat.
 
 ## Project Setup
 
@@ -16,6 +16,8 @@ A Next.js frontend for the Secrets Share service, providing a modern and secure 
    ```
 
    For production behind nginx, set `NEXT_PUBLIC_API_URL=` (empty) so the browser calls `/api` on the same domain. Both values are baked in at build time, so rebuild after changing them. Requires Node.js 20.9 or later.
+
+   The chat connects its WebSocket to the same `NEXT_PUBLIC_API_URL` (`http` becomes `ws`). In development the page runs on port 3000 and the backend on 8081, so the backend accepts sockets from the origins listed under `cors.allowed_origins` in `config.yaml`. The chat's encryption only works on HTTPS or `localhost`.
 
 2. **Install Dependencies**:
    ```bash
@@ -64,14 +66,18 @@ Keep the security headers in both files the same, and keep every `add_header` in
 
 ```
 web/
-├── app/                  # Next.js app directory
-│   ├── layout.tsx        # Root layout
-│   ├── page.tsx          # Home page
-│   └── view/             # Secret viewing pages
-├── components/           # React components
-├── lib/                  # Utility functions
-├── public/               # Static assets
-└── styles/               # CSS styles
+├── src/
+│   ├── app/                # Next.js app directory
+│   │   ├── layout.tsx      # Root layout
+│   │   ├── metadata.ts     # Page titles, descriptions, icons
+│   │   ├── page.tsx        # Home page (Create Secret, View Secret, Chat tabs)
+│   │   ├── view/           # Secret viewing page
+│   │   └── chat/           # Chat room page (room ID in the URL fragment)
+│   ├── components/         # React components (ui/ holds the shared primitives)
+│   └── lib/                # API client, encryption, chat crypto, socket and storage, with tests
+├── public/                 # Static assets and icons
+├── nginx.conf              # nginx for manual deployment
+└── nginx.docker.conf       # nginx for the Docker image
 ```
 
 ## Features
@@ -86,24 +92,15 @@ web/
 
 ## Metadata
 
-The application's metadata can be customized in `app/metadata.ts`:
-
-```typescript
-export const metadata = {
-  title: "Secrets Share",
-  description: "Secure secret sharing service",
-  keywords: ["secret sharing", "encryption", "security"],
-  authors: [{ name: "Your Name" }],
-  // Add other metadata as needed
-};
-```
+Page titles, descriptions, icons and Open Graph data live in `src/app/metadata.ts`. Each route's `layout.tsx` picks the matching export (for example `viewMetadata`, `chatMetadata`). The chat page is marked `noindex`.
 
 ## Development Notes
 
 - The application uses the App Router of Next.js 16, exported as static files (`output: "export"`)
 - Linting uses the ESLint CLI (`npm run lint`), because Next.js 16 removed `next lint`
 - Static export is used for production builds
-- All encryption is performed client-side before sending to the API
+- All encryption is performed client-side before sending to the API (Web Crypto: PBKDF2, HKDF, AES-GCM, HMAC)
+- Tests run with Jest (`npm test`); the chat client is tested against a fake server that speaks the real protocol
 - Environment variables prefixed with `NEXT_PUBLIC_` are exposed to the browser
 
 ## Learn More
