@@ -1,0 +1,332 @@
+// Package chat keeps temporary end-to-end encrypted chat rooms in memory.
+// The server never sees plaintext: names and messages arrive already encrypted,
+// and only hashes of the join token, admin key and session tokens are kept.
+// Rooms live in one process, so this only works on a single instance; scaling out would need Redis pub/sub.
+package chat
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"errors"
+	"sync"
+	"time"
+)
+
+// MaxMembers is the hard cap per room, admin included.
+const MaxMembers = 5
+
+const outBuffer = 64
+
+var (
+	ErrNotFound     = errors.New("room not found") // also returned for a wrong join token
+	ErrBadAdminKey  = errors.New("wrong admin key")
+	ErrRoomFull     = errors.New("room is full")
+	ErrNameTaken    = errors.New("name is taken")
+	ErrTooManyRooms = errors.New("too many rooms")
+)
+
+type Reason string
+
+const (
+	ReasonIdle     Reason = "idle"
+	ReasonLifetime Reason = "lifetime"
+	ReasonDeleted  Reason = "deleted"
+)
+
+type Config struct {
+	IdleTimeout time.Duration // no messages for this long destroys the room
+	SeatHold    time.Duration // how long a dropped member keeps their seat
+	MaxRooms    int
+}
+
+// Event is pushed to a connected seat. Data is an opaque ciphertext.
+type Event struct {
+	Type    string `json:"type"` // joined, left, msg, destroyed
+	Seat    string `json:"seat,omitempty"`
+	EncName string `json:"encName,omitempty"`
+	Data    string `json:"data,omitempty"`
+	Reason  Reason `json:"reason,omitempty"`
+}
+
+type Member struct {
+	Seat    string `json:"seat"`
+	EncName string `json:"encName"`
+	IsAdmin bool   `json:"isAdmin"`
+}
+
+type JoinRequest struct {
+	RoomID       string
+	JoinToken    string
+	EncName      string
+	NameHMAC     string
+	SessionToken string // reclaims a held seat after a reload or drop
+	AdminKey     string // claims the admin seat
+}
+
+type Session struct {
+	SeatID       string
+	SessionToken string
+	IsAdmin      bool
+	WrappedKey   string
+	Members      []Member
+	Out          <-chan Event // closed when this connection is replaced, removed or the room dies
+}
+
+type seat struct {
+	id          string
+	encName     string
+	nameHMAC    string
+	isAdmin     bool
+	sessionHash [32]byte
+	out         chan Event // nil while disconnected
+	hold        *time.Timer
+	holdGen     int
+}
+
+type room struct {
+	id         string
+	salt       string
+	wrappedKey string
+	joinHash   [32]byte
+	adminHash  [32]byte
+	seats      map[string]*seat
+	idleAt     time.Time
+	idle       *time.Timer
+	lifetime   *time.Timer
+}
+
+type Hub struct {
+	cfg   Config
+	mu    sync.Mutex // one lock for everything: rooms are tiny and ops are short
+	rooms map[string]*room
+}
+
+func NewHub(cfg Config) *Hub {
+	return &Hub{cfg: cfg, rooms: make(map[string]*room)}
+}
+
+func hash(s string) [32]byte { return sha256.Sum256([]byte(s)) }
+
+func hashEq(a, b [32]byte) bool { return subtle.ConstantTimeCompare(a[:], b[:]) == 1 }
+
+// Create stores a new room. The caller validates the lifetime.
+func (h *Hub) Create(salt, wrappedKey, joinToken, adminKey string, lifetime time.Duration) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.rooms) >= h.cfg.MaxRooms {
+		return "", ErrTooManyRooms
+	}
+	r := &room{
+		id:         rand.Text(),
+		salt:       salt,
+		wrappedKey: wrappedKey,
+		joinHash:   hash(joinToken),
+		adminHash:  hash(adminKey),
+		seats:      make(map[string]*seat),
+		idleAt:     time.Now().Add(h.cfg.IdleTimeout),
+	}
+	r.idle = time.AfterFunc(h.cfg.IdleTimeout, func() { h.expire(r, ReasonIdle) })
+	r.lifetime = time.AfterFunc(lifetime, func() { h.expire(r, ReasonLifetime) })
+	h.rooms[r.id] = r
+	return r.id, nil
+}
+
+func (h *Hub) Exists(id string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.rooms[id] != nil
+}
+
+func (h *Hub) Join(req JoinRequest) (*Session, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r := h.rooms[req.RoomID]
+	if r == nil || !hashEq(r.joinHash, hash(req.JoinToken)) {
+		return nil, ErrNotFound
+	}
+
+	// Reload or drop: the session token gets the same seat and role back.
+	if req.SessionToken != "" {
+		sh := hash(req.SessionToken)
+		for _, s := range r.seats {
+			if hashEq(s.sessionHash, sh) {
+				return h.connect(r, s, req.SessionToken), nil
+			}
+		}
+	}
+
+	if req.AdminKey != "" {
+		if !hashEq(r.adminHash, hash(req.AdminKey)) {
+			return nil, ErrBadAdminKey
+		}
+		// New device or tab: the admin key takes over the existing admin seat.
+		for _, s := range r.seats {
+			if s.isAdmin {
+				return h.connect(r, s, rand.Text()), nil
+			}
+		}
+	}
+
+	if len(r.seats) >= MaxMembers {
+		return nil, ErrRoomFull
+	}
+	for _, s := range r.seats {
+		if s.nameHMAC == req.NameHMAC {
+			return nil, ErrNameTaken
+		}
+	}
+	s := &seat{id: rand.Text(), encName: req.EncName, nameHMAC: req.NameHMAC, isAdmin: req.AdminKey != ""}
+	r.seats[s.id] = s
+	h.broadcast(r, s.id, Event{Type: "joined", Seat: s.id, EncName: s.encName})
+	return h.connect(r, s, rand.Text()), nil
+}
+
+// connect binds a fresh connection to the seat, closing any older one.
+func (h *Hub) connect(r *room, s *seat, token string) *Session {
+	if s.out != nil {
+		close(s.out)
+	}
+	if s.hold != nil {
+		s.hold.Stop()
+		s.hold = nil
+	}
+	s.holdGen++
+	s.out = make(chan Event, outBuffer)
+	s.sessionHash = hash(token)
+
+	members := make([]Member, 0, len(r.seats))
+	for _, m := range r.seats {
+		members = append(members, Member{Seat: m.id, EncName: m.encName, IsAdmin: m.isAdmin})
+	}
+	return &Session{SeatID: s.id, SessionToken: token, IsAdmin: s.isAdmin, WrappedKey: r.wrappedKey, Members: members, Out: s.out}
+}
+
+// Message relays an opaque ciphertext to everyone else and resets the idle timer.
+func (h *Hub) Message(roomID, seatID, data string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r := h.rooms[roomID]
+	if r == nil || r.seats[seatID] == nil {
+		return ErrNotFound
+	}
+	r.idleAt = time.Now().Add(h.cfg.IdleTimeout)
+	r.idle.Reset(h.cfg.IdleTimeout)
+	h.broadcast(r, seatID, Event{Type: "msg", Seat: seatID, Data: data})
+	return nil
+}
+
+// Disconnect is called when a socket ends. out identifies which connection
+// ended, so a late cleanup from a replaced socket is ignored.
+func (h *Hub) Disconnect(roomID, seatID string, out <-chan Event) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r := h.rooms[roomID]
+	if r == nil {
+		return
+	}
+	if s := r.seats[seatID]; s != nil && s.out != nil && s.out == out {
+		h.drop(r, s)
+	}
+}
+
+// drop marks a seat as offline; a member's seat is freed after SeatHold, the admin's never.
+func (h *Hub) drop(r *room, s *seat) {
+	close(s.out)
+	s.out = nil
+	if s.isAdmin {
+		return
+	}
+	s.holdGen++
+	gen := s.holdGen
+	s.hold = time.AfterFunc(h.cfg.SeatHold, func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.rooms[r.id] == r && r.seats[s.id] == s && s.out == nil && s.holdGen == gen {
+			h.free(r, s)
+		}
+	})
+}
+
+// Leave is the explicit Leave/Evacuate: frees a member's seat now, or destroys the room for the admin.
+func (h *Hub) Leave(roomID, seatID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r := h.rooms[roomID]
+	if r == nil || r.seats[seatID] == nil {
+		return
+	}
+	s := r.seats[seatID]
+	if s.isAdmin {
+		h.destroy(r, ReasonDeleted)
+		return
+	}
+	if s.out != nil {
+		close(s.out)
+		s.out = nil
+	}
+	h.free(r, s)
+}
+
+func (h *Hub) free(r *room, s *seat) {
+	if s.hold != nil {
+		s.hold.Stop()
+	}
+	delete(r.seats, s.id)
+	h.broadcast(r, s.id, Event{Type: "left", Seat: s.id})
+}
+
+func (h *Hub) Destroy(roomID string, reason Reason) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if r := h.rooms[roomID]; r != nil {
+		h.destroy(r, reason)
+	}
+}
+
+func (h *Hub) expire(r *room, reason Reason) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.rooms[r.id] != r {
+		return
+	}
+	// A message may have reset the idle timer while this callback was already queued.
+	if reason == ReasonIdle && time.Now().Before(r.idleAt) {
+		return
+	}
+	h.destroy(r, reason)
+}
+
+func (h *Hub) destroy(r *room, reason Reason) {
+	r.idle.Stop()
+	r.lifetime.Stop()
+	for _, s := range r.seats {
+		if s.hold != nil {
+			s.hold.Stop()
+		}
+		if s.out != nil {
+			select {
+			case s.out <- Event{Type: "destroyed", Reason: reason}:
+			default:
+			}
+			close(s.out)
+			s.out = nil
+		}
+	}
+	delete(h.rooms, r.id)
+}
+
+// broadcast sends to every connected seat except `except`. A client too slow
+// to keep up is dropped rather than blocking the room; it can reconnect.
+func (h *Hub) broadcast(r *room, except string, e Event) {
+	for _, s := range r.seats {
+		if s.id == except || s.out == nil {
+			continue
+		}
+		select {
+		case s.out <- e:
+		default:
+			h.drop(r, s)
+		}
+	}
+}
