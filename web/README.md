@@ -82,6 +82,7 @@ web/
 - Custom expiry time selection
 - Burn after reading support
 - Custom secret names
+- Temporary end-to-end encrypted group chat (`/chat/#<room>`), see the main README
 
 ## Metadata
 

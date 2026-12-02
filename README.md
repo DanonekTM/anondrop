@@ -30,6 +30,7 @@ _Server logs showing the application's runtime information and request handling_
 - REST API with JSON endpoints
 - Optional rate limiting with Redis
 - File-based storage for secrets
+- Temporary end-to-end encrypted group chat (see [Temporary chat](#temporary-chat))
 
 ## Project Structure
 
@@ -255,6 +256,21 @@ This release fixes several bugs and security issues. If you already run AnonDrop
 6. **Chat:** copy the new `web/nginx.conf` (or rebuild the `web` image) so `/api/chat/ws` gets the WebSocket upgrade headers. Without them the chat page can't connect.
 7. **Custom names:** new secrets need names of 10–32 characters. Secrets that already have shorter names can still be opened. Names are now indexed in `data/secrets/names/`; the server builds that index for existing secrets on first start.
 
+## Temporary chat
+
+The Chat tab creates a private group chat for up to 5 people, admin included. The creator picks a password (at least 10 characters) and a maximum lifetime (1, 6, 12 or 24 hours), and shares the link `/chat/#<room>` and the password separately. The room is deleted after 30 minutes without messages, or at its lifetime, whichever comes first. Nothing about it is written to disk.
+
+- **End-to-end encryption.** The room key is made in the creator's browser. A password-derived key (PBKDF2, 600,000 rounds) locks it, and a separate join token derived from the same password proves the password to the server. Messages and display names are encrypted with AES-256-GCM. The server stores, in memory only, the salt, the locked room key and hashes of the join token, admin key and session tokens. It never sees the password, the room key, names or messages.
+- **No history.** The server keeps no messages. It passes each one to whoever is connected and forgets it, so people who join later see only what is sent after they join. Each tab keeps its own copy, encrypted with the room key, in `sessionStorage` so a reload can restore it after the password is typed again.
+- **Admin.** The creator gets an admin key (`ADM-XXXX-…`) shown once. With the password, it proves admin rights from any device. The admin can clear the chat, change the password, remove people and delete the room. Removing someone rotates the room key and sets a new password, and the server cuts the removed person off before it hands the new key to the others, so they can't read anything sent afterwards.
+- **No trail.** The room ID lives in the URL fragment, which browsers never send, and inside the WebSocket, never in a URL the server sees. nginx and the backend don't log chat requests, and the rate limiter's log leaves out chat IPs.
+- **Evacuate.** Any member can leave instantly and wipe everything the chat stored in their browser.
+- **Limits.** 5 people per room, 5 open rooms per IP, 1,000 rooms per server (`chat.max_rooms`), 10 wrong passwords and 5 wrong admin keys per room per minute, 30 messages per 10 seconds per connection, and 4,000 characters per message. The chat routes also have their own entries in `rate_limit.routes`.
+
+**What the server can't protect against.** The server is trusted to serve honest JavaScript and to pass messages on. It can't read them, but someone who controls the server could change the page to leak keys. A weak password can be guessed offline by anyone who gets the locked room key, which the server only hands out after the join token checks out. Screenshots, copies and what people remember are out of reach.
+
+**Single instance.** Rooms live in the backend process's memory, so a restart deletes every room and the backend can't run as more than one instance. Settings are in the `chat` section of `config.yaml`.
+
 ## API Endpoints
 
 The REST API is available at `/api`. Main endpoints:
@@ -301,6 +317,26 @@ The REST API is available at `/api`. Main endpoints:
      "captchaToken": "turnstile_token"
    }
    ```
+
+4. **Create a chat room**:
+
+   ```http
+   POST /api/chat
+   Content-Type: application/json
+
+   {
+     "salt": "base64",
+     "wrappedKey": "base64 room key locked under the password-derived key",
+     "joinToken": "base64 token derived from the password",
+     "adminKey": "ADM-XXXX-XXXX-XXXX-XXXX-XXXX",
+     "lifetime": "12h",
+     "captchaToken": "turnstile_token"
+   }
+   ```
+
+   `lifetime` is one of `1h`, `6h`, `12h`, `24h` (default `12h`). Returns `{"roomId": "..."}`.
+
+5. **Chat socket**: `GET /api/chat/ws` upgrades to a WebSocket. The room ID, join token and encrypted name are sent inside it; the protocol is described in `internal/api/handlers/chat_handler.go`.
 
 ## Security Considerations
 

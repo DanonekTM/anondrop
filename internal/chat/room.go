@@ -5,9 +5,11 @@
 package chat
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"sync"
 	"time"
@@ -18,11 +20,28 @@ const MaxMembers = 5
 
 const outBuffer = 64
 
-// Wrong admin keys allowed per room per window; counted per room so new sockets can't reset it.
+// Wrong guesses allowed per room per minute. Counted per room, so neither new
+// sockets nor many IPs can reset them.
 const (
-	adminTries     = 5
-	adminTryWindow = time.Minute
+	adminTries = 5
+	joinTries  = 10
+	tryWindow  = time.Minute
 )
+
+// RoomsPerOwner caps the rooms one IP can have open at once.
+const RoomsPerOwner = 5
+
+type tries struct {
+	fails int
+	reset time.Time
+}
+
+func (t *tries) blocked(max int) bool {
+	if now := time.Now(); now.After(t.reset) {
+		t.fails, t.reset = 0, now.Add(tryWindow)
+	}
+	return t.fails >= max
+}
 
 var (
 	ErrNotFound     = errors.New("room not found") // also returned for a wrong join token
@@ -30,6 +49,7 @@ var (
 	ErrRoomFull     = errors.New("room is full")
 	ErrNameTaken    = errors.New("name is taken")
 	ErrTooManyRooms = errors.New("too many rooms")
+	ErrOwnerLimit   = errors.New("too many rooms from this address")
 	ErrRateLimited  = errors.New("too many attempts")
 	ErrNameRequired = errors.New("name required") // a new seat needs a name; a held seat doesn't
 	ErrNotAdmin     = errors.New("admin only")
@@ -106,32 +126,49 @@ type room struct {
 	seats      map[string]*seat
 	idleAt     time.Time
 	endAt      time.Time // lifetime deadline, never moves
-	adminFails int
-	adminReset time.Time
+	owner      string    // keyed hash of the creator's IP, for RoomsPerOwner; never the IP itself
+	adminTries tries
+	joinTries  tries
 	idle       *time.Timer
 	lifetime   *time.Timer
 }
 
 type Hub struct {
-	cfg   Config
-	mu    sync.Mutex // one lock for everything: rooms are tiny and ops are short
-	rooms map[string]*room
+	cfg      Config
+	mu       sync.Mutex // one lock for everything: rooms are tiny and ops are short
+	rooms    map[string]*room
+	owners   map[string]int // open rooms per owner hash
+	ownerKey []byte         // random per process, so owner hashes can't be matched to IPs elsewhere
 }
 
 func NewHub(cfg Config) *Hub {
-	return &Hub{cfg: cfg, rooms: make(map[string]*room)}
+	return &Hub{cfg: cfg, rooms: make(map[string]*room), owners: make(map[string]int), ownerKey: []byte(rand.Text())}
+}
+
+func (h *Hub) ownerHash(ip string) string {
+	if ip == "" {
+		return ""
+	}
+	m := hmac.New(sha256.New, h.ownerKey)
+	m.Write([]byte(ip))
+	return hex.EncodeToString(m.Sum(nil))
 }
 
 func hash(s string) [32]byte { return sha256.Sum256([]byte(s)) }
 
 func hashEq(a, b [32]byte) bool { return subtle.ConstantTimeCompare(a[:], b[:]) == 1 }
 
-// Create stores a new room. The caller validates the lifetime.
-func (h *Hub) Create(salt, wrappedKey, joinToken, adminKey string, lifetime time.Duration) (string, error) {
+// Create stores a new room. The caller validates the lifetime. creatorIP may be
+// empty (no per-owner cap); only a keyed hash of it is kept.
+func (h *Hub) Create(salt, wrappedKey, joinToken, adminKey string, lifetime time.Duration, creatorIP string) (string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if len(h.rooms) >= h.cfg.MaxRooms {
 		return "", ErrTooManyRooms
+	}
+	owner := h.ownerHash(creatorIP)
+	if owner != "" && h.owners[owner] >= RoomsPerOwner {
+		return "", ErrOwnerLimit
 	}
 	r := &room{
 		id:         rand.Text(),
@@ -142,6 +179,10 @@ func (h *Hub) Create(salt, wrappedKey, joinToken, adminKey string, lifetime time
 		seats:      make(map[string]*seat),
 		idleAt:     time.Now().Add(h.cfg.IdleTimeout),
 		endAt:      time.Now().Add(lifetime),
+		owner:      owner,
+	}
+	if owner != "" {
+		h.owners[owner]++
 	}
 	r.idle = time.AfterFunc(h.cfg.IdleTimeout, func() { h.expire(r, ReasonIdle) })
 	r.lifetime = time.AfterFunc(lifetime, func() { h.expire(r, ReasonLifetime) })
@@ -170,7 +211,14 @@ func (h *Hub) Unlock(roomID, joinToken string) (string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	r := h.rooms[roomID]
-	if r == nil || !hashEq(r.joinHash, hash(joinToken)) {
+	if r == nil {
+		return "", ErrNotFound
+	}
+	if r.joinTries.blocked(joinTries) {
+		return "", ErrRateLimited
+	}
+	if !hashEq(r.joinHash, hash(joinToken)) {
+		r.joinTries.fails++
 		return "", ErrNotFound
 	}
 	return r.wrappedKey, nil
@@ -196,14 +244,11 @@ func (h *Hub) Join(req JoinRequest) (*Session, error) {
 	}
 
 	if req.AdminKey != "" {
-		if now := time.Now(); now.After(r.adminReset) {
-			r.adminFails, r.adminReset = 0, now.Add(adminTryWindow)
-		}
-		if r.adminFails >= adminTries {
+		if r.adminTries.blocked(adminTries) {
 			return nil, ErrRateLimited
 		}
 		if !hashEq(r.adminHash, hash(req.AdminKey)) {
-			r.adminFails++
+			r.adminTries.fails++
 			return nil, ErrBadAdminKey
 		}
 		// New device or tab: the admin key takes over the existing admin seat.
@@ -481,6 +526,11 @@ func (h *Hub) destroy(r *room, reason Reason) {
 		}
 	}
 	delete(h.rooms, r.id)
+	if r.owner != "" {
+		if h.owners[r.owner]--; h.owners[r.owner] <= 0 {
+			delete(h.owners, r.owner)
+		}
+	}
 }
 
 // broadcast sends to every connected seat except `except`. A client too slow

@@ -31,6 +31,8 @@ const (
 	maxFrameBytes    = 32 << 10
 	maxFieldBytes    = 1 << 10 // salt, keys, tokens, encrypted names
 	handshakeTimeout = 30 * time.Second
+	maxMsgsPerWindow = 30 // per connection; extra messages are dropped with "too_fast"
+	msgWindow        = 10 * time.Second
 	pingInterval     = 30 * time.Second
 	writeTimeout     = 10 * time.Second
 )
@@ -94,7 +96,11 @@ func (h *ChatHandler) CreateRoom(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid lifetime"})
 		return
 	}
-	id, err := h.hub.Create(req.Salt, req.WrappedKey, req.JoinToken, req.AdminKey, lifetime)
+	id, err := h.hub.Create(req.Salt, req.WrappedKey, req.JoinToken, req.AdminKey, lifetime, c.ClientIP())
+	if errors.Is(err, chat.ErrOwnerLimit) {
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "You have too many open chat rooms. Delete one or wait for it to expire."})
+		return
+	}
 	if errors.Is(err, chat.ErrTooManyRooms) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Too many chat rooms right now, try again later"})
 		return
@@ -213,6 +219,9 @@ func (h *ChatHandler) handshake(parent context.Context, conn *websocket.Conn) (*
 	}
 	joinToken := f.JoinToken
 	wrapped, err := h.hub.Unlock(roomID, joinToken)
+	if errors.Is(err, chat.ErrRateLimited) {
+		return nil, "", StatusRateLimited
+	}
 	if err != nil {
 		return nil, "", StatusNotFound
 	}
@@ -262,6 +271,8 @@ func (h *ChatHandler) handshake(parent context.Context, conn *websocket.Conn) (*
 
 func (h *ChatHandler) readLoop(ctx context.Context, done context.CancelFunc, conn *websocket.Conn, roomID string, sess *chat.Session) {
 	defer done()
+	var sent int
+	windowStart := time.Now()
 	for {
 		var f frame
 		if wsjson.Read(ctx, conn, &f) != nil {
@@ -269,6 +280,15 @@ func (h *ChatHandler) readLoop(ctx context.Context, done context.CancelFunc, con
 		}
 		switch f.Type {
 		case "msg":
+			if time.Since(windowStart) > msgWindow {
+				sent, windowStart = 0, time.Now()
+			}
+			if sent++; sent > maxMsgsPerWindow {
+				if write(ctx, conn, frame{Type: "error", Code: "too_fast"}) != nil {
+					return
+				}
+				continue
+			}
 			if len(f.Data) > maxMessageBytes {
 				if write(ctx, conn, frame{Type: "error", Code: "too_long"}) != nil {
 					return

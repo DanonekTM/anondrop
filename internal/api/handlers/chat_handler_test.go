@@ -504,3 +504,55 @@ func TestChatKickedClientNeverGetsNewKey(t *testing.T) {
 	bob.send(map[string]any{"type": "msg", "data": "after kick"})
 	admin.expect("msg")
 }
+
+func TestChatJoinGuessesClosedAsRateLimited(t *testing.T) {
+	srv := chatServer(t, chat.Config{})
+	room := createRoom(t, srv, "1h")
+	for i := 0; i < 10; i++ {
+		c := dial(t, srv)
+		c.send(map[string]any{"type": "hello", "roomId": room})
+		c.expect("salt")
+		c.send(map[string]any{"type": "auth", "joinToken": "guess"})
+		c.expectClose(StatusNotFound)
+	}
+	c := dial(t, srv)
+	c.send(map[string]any{"type": "hello", "roomId": room})
+	c.expect("salt")
+	c.send(map[string]any{"type": "auth", "joinToken": tJoin})
+	c.expectClose(StatusRateLimited)
+}
+
+func TestChatCreateLimitsOpenRoomsPerIP(t *testing.T) {
+	srv := chatServer(t, chat.Config{})
+	for i := 0; i < chat.RoomsPerOwner; i++ {
+		createRoom(t, srv, "1h")
+	}
+	body := `{"salt":"s","wrappedKey":"w","joinToken":"j","adminKey":"a","lifetime":"1h"}`
+	resp, err := http.Post(srv.URL+"/api/chat", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status %d, want 429", resp.StatusCode)
+	}
+}
+
+func TestChatMessageFloodIsDropped(t *testing.T) {
+	srv := chatServer(t, chat.Config{})
+	room := createRoom(t, srv, "1h")
+	admin, _ := enter(t, srv, room, asAdmin("ann"))
+	sam, _ := enter(t, srv, room, asMember("sam"))
+	admin.expect("joined")
+
+	for i := 0; i < maxMsgsPerWindow+1; i++ {
+		sam.send(map[string]any{"type": "msg", "data": "x"})
+	}
+	if e := sam.expect("error"); e["code"] != "too_fast" {
+		t.Fatalf("got %v", e)
+	}
+	for i := 0; i < maxMsgsPerWindow; i++ {
+		admin.expect("msg")
+	}
+	admin.silent()
+}

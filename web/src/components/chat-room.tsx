@@ -220,6 +220,7 @@ export function ChatRoom({ roomId }: { roomId: string }) {
           break;
         case "error":
           if (e.code === "too_long") toast.error(`Messages can be at most ${MAX_TEXT} characters.`);
+          if (e.code === "too_fast") toast.error("You're sending messages too fast. Some weren't delivered.");
           break;
         case "status":
           setReconnecting(e.status === "reconnecting");

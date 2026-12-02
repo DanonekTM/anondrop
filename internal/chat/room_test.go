@@ -28,7 +28,7 @@ func testHub(t *testing.T, cfg Config) *Hub {
 
 func mustCreate(t *testing.T, h *Hub, lifetime time.Duration) string {
 	t.Helper()
-	id, err := h.Create("salt", "wrapped", joinTok, adminKey, lifetime)
+	id, err := h.Create("salt", "wrapped", joinTok, adminKey, lifetime, "")
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -323,7 +323,7 @@ func TestGlobalRoomCap(t *testing.T) {
 	h := testHub(t, Config{MaxRooms: 2})
 	mustCreate(t, h, time.Hour)
 	id := mustCreate(t, h, time.Hour)
-	if _, err := h.Create("s", "w", "j", "a", time.Hour); !errors.Is(err, ErrTooManyRooms) {
+	if _, err := h.Create("s", "w", "j", "a", time.Hour, ""); !errors.Is(err, ErrTooManyRooms) {
 		t.Fatalf("got %v, want ErrTooManyRooms", err)
 	}
 	h.Destroy(id, ReasonDeleted)
@@ -480,5 +480,44 @@ func TestSessionReportsTimeLeft(t *testing.T) {
 	}
 	if b := mustJoin(t, h, member(id, "bob")); b.IdleLeft <= 150*time.Millisecond {
 		t.Fatalf("idle left %v should reset after a message", b.IdleLeft)
+	}
+}
+
+func TestJoinTokenGuessesAreLimitedPerRoom(t *testing.T) {
+	h := testHub(t, Config{})
+	id := mustCreate(t, h, time.Hour)
+	for i := 0; i < joinTries; i++ {
+		if _, err := h.Unlock(id, fmt.Sprint("guess", i)); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("guess %d: %v", i, err)
+		}
+	}
+	if _, err := h.Unlock(id, joinTok); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("after %d wrong guesses even the right token: %v, want ErrRateLimited", joinTries, err)
+	}
+	other := mustCreate(t, h, time.Hour)
+	if _, err := h.Unlock(other, joinTok); err != nil {
+		t.Fatalf("another room must not be affected: %v", err)
+	}
+}
+
+func TestRoomsPerOwnerCap(t *testing.T) {
+	h := testHub(t, Config{})
+	var ids []string
+	for i := 0; i < RoomsPerOwner; i++ {
+		id, err := h.Create("s", "w", "j", "a", time.Hour, "1.2.3.4")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	if _, err := h.Create("s", "w", "j", "a", time.Hour, "1.2.3.4"); !errors.Is(err, ErrOwnerLimit) {
+		t.Fatalf("got %v, want ErrOwnerLimit", err)
+	}
+	if _, err := h.Create("s", "w", "j", "a", time.Hour, "5.6.7.8"); err != nil {
+		t.Fatalf("other owner: %v", err)
+	}
+	h.Destroy(ids[0], ReasonDeleted)
+	if _, err := h.Create("s", "w", "j", "a", time.Hour, "1.2.3.4"); err != nil {
+		t.Fatalf("after one room is gone: %v", err)
 	}
 }
