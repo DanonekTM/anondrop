@@ -19,6 +19,7 @@ import (
 const (
 	StatusRoomDestroyed websocket.StatusCode = 4000 // followed a "destroyed" frame with the reason
 	StatusLeft          websocket.StatusCode = 4001 // left, removed, or replaced by a newer connection
+	StatusTooSlow       websocket.StatusCode = 4002 // couldn't keep up; the client reconnects
 	StatusBadRequest    websocket.StatusCode = 4400
 	StatusNotFound      websocket.StatusCode = 4404 // unknown room or wrong password: deliberately the same
 	StatusRoomFull      websocket.StatusCode = 4409
@@ -175,6 +176,10 @@ func (h *ChatHandler) Socket(c *gin.Context) {
 		case e, ok := <-sess.Out:
 			if !ok {
 				conn.Close(StatusLeft, closeReason(StatusLeft))
+				return
+			}
+			if e.Type == "dropped" {
+				conn.Close(StatusTooSlow, "too slow")
 				return
 			}
 			if write(ctx, conn, e) != nil {

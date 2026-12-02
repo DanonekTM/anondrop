@@ -93,7 +93,7 @@ func (realClock) AfterFunc(d time.Duration, f func()) Timer { return time.AfterF
 
 // Event is pushed to a connected seat. Data is an opaque ciphertext.
 type Event struct {
-	Type    string `json:"type"` // joined, left, msg, cleared, password_changed, kicked, removed, destroyed
+	Type    string `json:"type"` // joined, left, msg, cleared, password_changed, kicked, removed, destroyed, dropped (server-side only)
 	Seat    string `json:"seat,omitempty"`
 	EncName string `json:"encName,omitempty"`
 	Data    string `json:"data,omitempty"`
@@ -426,10 +426,7 @@ func (h *Hub) Kick(roomID, adminSeat, target string, p PasswordChange, rekey str
 		return ErrBadTarget
 	}
 	if t.out != nil {
-		select {
-		case t.out <- Event{Type: "removed"}:
-		default:
-		}
+		pushLast(t.out, Event{Type: "removed"})
 		close(t.out)
 		t.out = nil
 	}
@@ -564,10 +561,7 @@ func (h *Hub) destroy(r *room, reason Reason) {
 			s.hold.Stop()
 		}
 		if s.out != nil {
-			select {
-			case s.out <- Event{Type: "destroyed", Reason: reason}:
-			default:
-			}
+			pushLast(s.out, Event{Type: "destroyed", Reason: reason})
 			close(s.out)
 			s.out = nil
 		}
@@ -581,7 +575,8 @@ func (h *Hub) destroy(r *room, reason Reason) {
 }
 
 // broadcast sends to every connected seat except `except`. A client too slow
-// to keep up is dropped rather than blocking the room; it can reconnect.
+// to keep up is dropped rather than blocking the room; the "dropped" marker
+// tells its connection to close with a code that makes the client reconnect.
 func (h *Hub) broadcast(r *room, except string, e Event) {
 	for _, s := range r.seats {
 		if s.id == except || s.out == nil {
@@ -590,7 +585,25 @@ func (h *Hub) broadcast(r *room, except string, e Event) {
 		select {
 		case s.out <- e:
 		default:
+			pushLast(s.out, Event{Type: "dropped"})
 			h.drop(r, s)
+		}
+	}
+}
+
+// pushLast queues a final event even when the queue is full, by dropping the
+// oldest pending ones; whoever is being cut off won't need those anyway.
+// Only the hub sends on these channels, under its lock, so this can't block.
+func pushLast(ch chan Event, e Event) {
+	for {
+		select {
+		case ch <- e:
+			return
+		default:
+			select {
+			case <-ch:
+			default:
+			}
 		}
 	}
 }

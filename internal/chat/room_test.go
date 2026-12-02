@@ -540,3 +540,94 @@ func TestRoomsPerOwnerCap(t *testing.T) {
 		t.Fatalf("after one room is gone: %v", err)
 	}
 }
+
+func TestReturningSeatCannotTakeAnotherSeatsName(t *testing.T) {
+	h := testHub(t, Config{})
+	id := mustCreate(t, h, time.Hour)
+	mustJoin(t, h, admin(id))
+	sam := mustJoin(t, h, member(id, "sam"))
+	bob := mustJoin(t, h, member(id, "bob"))
+
+	h.Disconnect(id, bob.SeatID, bob.Out)
+	mustJoin(t, h, JoinRequest{RoomID: id, JoinToken: joinTok, SessionToken: bob.SessionToken, EncName: "enc-sam-again", NameHMAC: "mac-sam"})
+
+	late := mustJoin(t, h, member(id, "late"))
+	for _, m := range late.Members {
+		if m.Seat == bob.SeatID && m.EncName != "enc-bob" {
+			t.Fatalf("bob's seat took the name %q", m.EncName)
+		}
+		if m.Seat == sam.SeatID && m.EncName != "enc-sam" {
+			t.Fatalf("sam's name changed to %q", m.EncName)
+		}
+	}
+}
+
+// drain reads everything left on a seat's channel until it is closed.
+func drain(t *testing.T, out <-chan Event) []Event {
+	t.Helper()
+	var got []Event
+	for {
+		select {
+		case e, ok := <-out:
+			if !ok {
+				return got
+			}
+			got = append(got, e)
+		case <-time.After(time.Second):
+			t.Fatal("channel never closed")
+		}
+	}
+}
+
+func TestSlowClientIsToldToReconnectAndKeepsItsSeat(t *testing.T) {
+	h := testHub(t, Config{})
+	id := mustCreate(t, h, time.Hour)
+	a := mustJoin(t, h, admin(id))
+	s := mustJoin(t, h, member(id, "sam")) // never reads
+	waitEvent(t, a.Out)
+
+	for i := 0; i <= outBuffer; i++ {
+		if err := h.Message(id, a.SeatID, "ct"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := drain(t, s.Out)
+	if last := got[len(got)-1]; last.Type != "dropped" {
+		t.Fatalf("last event %+v, want dropped", last)
+	}
+	back := mustJoin(t, h, JoinRequest{RoomID: id, JoinToken: joinTok, SessionToken: s.SessionToken})
+	if back.SeatID != s.SeatID {
+		t.Fatal("a dropped client should get its seat back")
+	}
+}
+
+func TestFinalNoticesSurviveAFullQueue(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		end  func(h *Hub, id, adminSeat, target string)
+		want string
+	}{
+		{"kick", func(h *Hub, id, adminSeat, target string) {
+			_ = h.Kick(id, adminSeat, target, PasswordChange{"s", "w", "j"}, "k2")
+		}, "removed"},
+		{"destroy", func(h *Hub, id, _, _ string) { h.Destroy(id, ReasonDeleted) }, "destroyed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := testHub(t, Config{})
+			id := mustCreate(t, h, time.Hour)
+			a := mustJoin(t, h, admin(id))
+			s := mustJoin(t, h, member(id, "sam"))
+			waitEvent(t, a.Out)
+			for i := 0; i < outBuffer; i++ { // exactly full, not yet dropped
+				_ = h.Message(id, a.SeatID, "ct")
+			}
+
+			tc.end(h, id, a.SeatID, s.SeatID)
+
+			got := drain(t, s.Out)
+			if last := got[len(got)-1]; last.Type != tc.want {
+				t.Fatalf("last event %+v, want %s", last, tc.want)
+			}
+		})
+	}
+}

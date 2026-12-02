@@ -302,6 +302,15 @@ describe("ChatClient live", () => {
     expect(server.members).toHaveLength(0);
   });
 
+  it("reconnects when the server drops it for being too slow (4002)", async () => {
+    const { server, events, client } = setup();
+    await client.join({ password: PASSWORD, name: "Sam" });
+
+    server.last.serverClose(4002, "too slow");
+    await until(() => events.some((e) => e.type === "resumed" || e.type === "ended"));
+    expect(events.some((e) => e.type === "resumed")).toBe(true);
+  });
+
   it("keeps retrying a reconnect while the room refuses joins for too many attempts", async () => {
     const { server, events, client } = setup();
     await client.join({ password: PASSWORD, name: "Sam" });
